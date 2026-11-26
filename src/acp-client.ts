@@ -74,6 +74,12 @@ export interface AcpDiscoveredModel {
     readonly id: string
     readonly acpModelId: string
     readonly thoughtLevel?: string
+    /**
+     * Effort choice with no per-effort ACP model id (e.g. Orchestrator
+     * models): applied via the `thought_level` session config option after
+     * `session/set_model`, t3code-style, instead of a `<base>-<level>` id.
+     */
+    readonly configOptionOnly?: boolean
   }[]
   readonly defaultAcpModelId: string
 }
@@ -202,14 +208,24 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
     name: "Orchestrator (Neon)",
     family: "gemini-pro-orchestrator-neon",
     defaultAcpModelId: "gemini-pro-orchestrator-neon",
-    variants: [],
+    variants: [
+      { id: "low", acpModelId: "gemini-pro-orchestrator-neon", thoughtLevel: "low", configOptionOnly: true },
+      { id: "medium", acpModelId: "gemini-pro-orchestrator-neon", thoughtLevel: "medium", configOptionOnly: true },
+      { id: "high", acpModelId: "gemini-pro-orchestrator-neon", thoughtLevel: "high", configOptionOnly: true },
+      { id: "xhigh", acpModelId: "gemini-pro-orchestrator-neon", thoughtLevel: "xhigh", configOptionOnly: true },
+    ],
   },
   {
     id: "gemini-pro-orchestrator-g1-pro",
     name: "Orchestrator (Argon)",
     family: "gemini-pro-orchestrator-g1-pro",
     defaultAcpModelId: "gemini-pro-orchestrator-g1-pro",
-    variants: [],
+    variants: [
+      { id: "low", acpModelId: "gemini-pro-orchestrator-g1-pro", thoughtLevel: "low", configOptionOnly: true },
+      { id: "medium", acpModelId: "gemini-pro-orchestrator-g1-pro", thoughtLevel: "medium", configOptionOnly: true },
+      { id: "high", acpModelId: "gemini-pro-orchestrator-g1-pro", thoughtLevel: "high", configOptionOnly: true },
+      { id: "xhigh", acpModelId: "gemini-pro-orchestrator-g1-pro", thoughtLevel: "xhigh", configOptionOnly: true },
+    ],
   },
   {
     id: "gemini-3.8-flash",
@@ -290,7 +306,12 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
   const matchedAvailIds = new Set<string>()
 
   const catalog: AcpDiscoveredModel[] = baseList.map((base) => {
-    const variants: Array<{ id: string; acpModelId: string; thoughtLevel?: string }> = []
+    const variants: Array<{
+      id: string
+      acpModelId: string
+      thoughtLevel?: string
+      configOptionOnly?: boolean
+    }> = []
     if (availIds.has(base.value)) {
       matchedAvailIds.add(base.value)
     }
@@ -312,6 +333,25 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
       if (!suffix) continue
       variants.push({ id: suffix, acpModelId: m.modelId, thoughtLevel: suffix })
       matchedAvailIds.add(m.modelId)
+    }
+
+    // Models without per-effort ACP model entries (e.g. the Orchestrator
+    // models, where `agy acp` advertises `thought_level` choices but no
+    // `<base>-<level>` model ids) still expose effort choices through the
+    // `thought_level` session config option. Publish those choices as
+    // config-option variants (acpModelId = base id) so OpenCode shows a
+    // thinking-level selector; the bridge dispatches them via
+    // `session/set_config_option` after `session/set_model` (t3code-style)
+    // instead of relying on per-effort model ids.
+    if (variants.length === 0 && Array.isArray(thoughtOpt?.options) && thoughtOrder.length > 0) {
+      for (const level of thoughtOrder) {
+        variants.push({
+          id: level,
+          acpModelId: base.value,
+          thoughtLevel: level,
+          configOptionOnly: true,
+        })
+      }
     }
 
     const defaultAcpModelId = availIds.has(base.value)
@@ -370,7 +410,12 @@ export function resolveAcpModelTarget(
   return {
     baseModelId: found.id,
     acpModelId: found.defaultAcpModelId,
-    thoughtLevel: found.variants.find((v) => v.acpModelId === found.defaultAcpModelId)?.thoughtLevel,
+    // Config-option variants share the base acpModelId, so a plain (no
+    // variant) selection must not inherit their effort; only per-effort
+    // model ids define a default thought level.
+    thoughtLevel: found.variants.find(
+      (v) => v.acpModelId === found.defaultAcpModelId && !v.configOptionOnly,
+    )?.thoughtLevel,
   }
 }
 

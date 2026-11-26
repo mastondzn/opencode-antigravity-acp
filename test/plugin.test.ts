@@ -10,6 +10,7 @@ import {
   buildModelCatalog,
   discoverAcpModels,
   resolveAcpAuthMethod,
+  resolveAcpModelTarget,
   resolveAgyBinary,
   type AcpDiscoveredModel,
   type AcpSessionUpdate,
@@ -405,7 +406,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
 })
 
 describe("Model catalog & family visibility", () => {
-  test("FALLBACK_MODELS has 9 distinct families and all 23 (model, variant) targets", () => {
+  test("FALLBACK_MODELS has 9 distinct families and all 29 (model, variant) targets", () => {
     expect(FALLBACK_MODELS).toHaveLength(9)
     const families = new Set<string>()
     let totalTargets = 0
@@ -416,13 +417,19 @@ describe("Model catalog & family visibility", () => {
       families.add(m.family!)
       totalTargets += m.variants.length > 0 ? m.variants.length : 1
     }
-    expect(totalTargets).toBe(23)
+    expect(totalTargets).toBe(29)
     expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-neon")?.name).toBe(
       "Orchestrator (Neon)",
     )
     expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-g1-pro")?.name).toBe(
       "Orchestrator (Argon)",
     )
+    // Orchestrator models take effort via the thought_level config option.
+    for (const id of ["gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-g1-pro"]) {
+      const m = FALLBACK_MODELS.find((x) => x.id === id)!
+      expect(m.variants.map((v) => v.id)).toEqual(["low", "medium", "high", "xhigh"])
+      expect(m.variants.every((v) => v.configOptionOnly === true && v.acpModelId === id)).toBe(true)
+    }
   })
 
   test("buildModelCatalog strips (ACP), discovers extra suffixes and standalone models", () => {
@@ -455,6 +462,77 @@ describe("Model catalog & family visibility", () => {
     expect(cat2[0].family).toBe("gemini-4-neon")
     expect(cat2[1].id).toBe("gemini-4-carbon")
     expect(cat2[1].family).toBe("gemini-4-carbon")
+  })
+
+  test("buildModelCatalog exposes thought_level choices as config-option variants for models without per-effort ids", () => {
+    const cat = buildModelCatalog({
+      models: {
+        availableModels: [
+          { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+          { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+          { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon) (ACP)" },
+        ],
+      },
+      configOptions: [
+        {
+          id: "model",
+          options: [
+            { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+            { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          ],
+        },
+        {
+          id: "thought_level",
+          options: [
+            { value: "low" },
+            { value: "medium" },
+            { value: "high" },
+            { value: "xhigh" },
+          ],
+        },
+      ],
+    })
+
+    // Suffix-based models keep their per-effort model ids untouched.
+    const neon = cat.find((m) => m.id === "gemini-4-neon")!
+    expect(neon.variants.map((v) => v.id)).toEqual(["low", "high"])
+    expect(neon.variants.every((v) => !v.configOptionOnly)).toBe(true)
+
+    // The Orchestrator gets the advertised thought_level choices as
+    // config-option variants pointing at the base model id.
+    const orch = cat.find((m) => m.id === "gemini-pro-orchestrator-neon")!
+    expect(orch.name).toBe("Orchestrator (Neon)")
+    expect(orch.variants.map((v) => v.id)).toEqual(["low", "medium", "high", "xhigh"])
+    expect(
+      orch.variants.every(
+        (v) => v.configOptionOnly === true && v.acpModelId === "gemini-pro-orchestrator-neon",
+      ),
+    ).toBe(true)
+    expect(orch.defaultAcpModelId).toBe("gemini-pro-orchestrator-neon")
+
+    // A plain (no variant) selection must not inherit an effort level.
+    const plain = resolveAcpModelTarget(cat, "gemini-pro-orchestrator-neon", undefined)
+    expect(plain.thoughtLevel).toBeUndefined()
+
+    // An explicit variant resolves to the base model + the effort to dispatch.
+    const picked = resolveAcpModelTarget(cat, "gemini-pro-orchestrator-neon", "high")
+    expect(picked).toEqual({
+      baseModelId: "gemini-pro-orchestrator-neon",
+      acpModelId: "gemini-pro-orchestrator-neon",
+      thoughtLevel: "high",
+    })
+  })
+
+  test("buildModelCatalog adds no config-option variants when thought_level is not advertised", () => {
+    const cat = buildModelCatalog({
+      models: {
+        availableModels: [{ modelId: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" }],
+      },
+      configOptions: [
+        { id: "model", options: [{ value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" }] },
+      ],
+    })
+    expect(cat[0].variants).toEqual([])
   })
 })
 
@@ -1387,6 +1465,74 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect((bridge as any).getOrCreateSession("ses-quota-1").proc).toBe(factoryCalls[0])
     expect(factoryCalls[0]._state.prompts.length).toBe(promptsBefore + 1)
     expect(factoryCalls[0]._state.setModels).toContain("gemini-4-hydrogen-high")
+    await bridge.disposeAll()
+  })
+
+  test("orchestrator effort variants dispatch thought_level after set_model", async () => {
+    const setModels: string[] = []
+    const configWrites: Array<[string, string]> = []
+    const fake: any = {
+      get disposed() {
+        return false
+      },
+      get isClosed() {
+        return false
+      },
+      initialize: async () => ({}),
+      authenticate: async () => ({}),
+      newSession: async () => ({ sessionId: "acp-orch-1" }),
+      resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+      setModel: async (_sid: string, modelId: string) => {
+        setModels.push(modelId)
+      },
+      setMode: async () => {},
+      setConfigOption: async (_sid: string, configId: string, value: string) => {
+        configWrites.push([configId, value])
+      },
+      closeSession: async () => {},
+      notifyCancel: () => {},
+      cancel: async () => {},
+      prompt: async () => ({ stopReason: "end_turn" }),
+      dispose: async () => {},
+    }
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => fake,
+    })
+
+    // Turn 1: Orchestrator (Neon) at #high — set_model on the base id,
+    // then thought_level dispatched as a config option.
+    const lm = bridge.createLanguageModel("gemini-pro-orchestrator-neon")
+    const res1 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      headers: { "x-opencode-session-id": "ses-orch-1", "x-opencode-variant": "high" },
+    } as any)
+    const parts1 = await readAllParts(res1.stream)
+    expect(parts1.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
+    expect(setModels).toEqual(["gemini-pro-orchestrator-neon"])
+    expect(configWrites).toContainEqual(["thought_level", "high"])
+
+    // Turn 2: same base model at #low — only thought_level re-dispatches,
+    // no redundant session/set_model.
+    const setModelsBefore = setModels.length
+    const res2 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "again" }] }],
+      headers: { "x-opencode-session-id": "ses-orch-1", "x-opencode-variant": "low" },
+    } as any)
+    await readAllParts(res2.stream)
+    expect(setModels.length).toBe(setModelsBefore)
+    expect(configWrites).toContainEqual(["thought_level", "low"])
+    expect(configWrites.filter(([id]) => id === "thought_level")).toHaveLength(2)
+
+    // Turn 3: plain Orchestrator selection (no variant) — no extra dispatch.
+    const configWritesBefore = configWrites.length
+    const res3 = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "plain" }] }],
+      headers: { "x-opencode-session-id": "ses-orch-1" },
+    } as any)
+    await readAllParts(res3.stream)
+    expect(configWrites.length).toBe(configWritesBefore)
+    expect(setModels.length).toBe(setModelsBefore)
+
     await bridge.disposeAll()
   })
 

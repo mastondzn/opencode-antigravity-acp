@@ -2625,23 +2625,42 @@ export class SessionBridgeManager {
         let { proc, acpSessionId, freshSession } = ensured
         let ensuredGeneration = s.startGeneration
 
-        // Apply model + thinking level target
+        // Apply model + thinking level target.
+        // Effort variants without per-effort ACP model ids (acpModelId ===
+        // baseModelId, e.g. Orchestrator config-option variants) are applied
+        // via the `thought_level` session config option after the model is
+        // set, t3code-style; per-effort model ids keep using session/set_model.
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
         const applyModelTarget = async (): Promise<void> => {
-          if (s.lastModelId !== target.acpModelId) {
+          const configOptionThought =
+            target.acpModelId === target.baseModelId ? target.thoughtLevel : undefined
+          // Selection key encodes the effort for config-option variants so
+          // switching effort on the same base model re-dispatches
+          // thought_level without a redundant session/set_model.
+          const selectionKey = configOptionThought
+            ? `${target.acpModelId}#${configOptionThought}`
+            : target.acpModelId
+          if (s.lastModelId === selectionKey) return
+          const sameBaseModel = s.lastModelId?.startsWith(`${target.acpModelId}#`)
+          if (!sameBaseModel) {
             try {
               await proc.setModel(acpSessionId, target.acpModelId)
             } catch {
               // Fallback to configOptions if combined ID isn't accepted on a model update
               await proc.setConfigOption(acpSessionId, "model", target.baseModelId).catch(() => {})
-              if (target.thoughtLevel) {
+              if (target.thoughtLevel && !configOptionThought) {
                 await proc
                   .setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
                   .catch(() => {})
               }
             }
-            s.lastModelId = target.acpModelId
           }
+          if (configOptionThought !== undefined) {
+            await proc
+              .setConfigOption(acpSessionId, "thought_level", configOptionThought)
+              .catch(() => {})
+          }
+          s.lastModelId = selectionKey
         }
         await applyModelTarget()
 
