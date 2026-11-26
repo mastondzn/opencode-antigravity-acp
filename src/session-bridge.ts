@@ -197,7 +197,10 @@ interface WarmSpare {
 
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
-const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
+// v2: catalog shape changed (configOptionOnly variants for models without
+// per-effort ACP model ids, e.g. Orchestrator). Bumping the key invalidates
+// caches written by older plugin versions instead of waiting out the TTL.
+const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v2"
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
 
 /**
