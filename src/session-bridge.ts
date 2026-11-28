@@ -286,8 +286,22 @@ function buildUsage(
   const rawInput = asNum(r?.inputTokens) ?? asNum(r?.input_tokens)
   const rawOutput = asNum(r?.outputTokens) ?? asNum(r?.output_tokens)
   const rawTotal = asNum(r?.totalTokens) ?? asNum(r?.total_tokens)
-  const rawCacheRead = asNum(r?.cachedReadTokens) ?? asNum(r?.cached_read_tokens)
-  const rawCacheWrite = asNum(r?.cachedWriteTokens) ?? asNum(r?.cached_write_tokens)
+  const rawCacheRead =
+    asNum(r?.cachedReadTokens) ??
+    asNum(r?.cached_read_tokens) ??
+    asNum(r?.cacheReadTokens) ??
+    asNum(r?.cache_read_tokens) ??
+    asNum(r?.cacheReadInputTokens) ??
+    asNum(r?.cache_read_input_tokens)
+  const rawCacheWrite =
+    asNum(r?.cachedWriteTokens) ??
+    asNum(r?.cached_write_tokens) ??
+    asNum(r?.cacheWriteTokens) ??
+    asNum(r?.cache_write_tokens) ??
+    asNum(r?.cacheWriteInputTokens) ??
+    asNum(r?.cache_write_input_tokens) ??
+    asNum(r?.cacheCreationInputTokens) ??
+    asNum(r?.cache_creation_input_tokens)
   const reasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens)
   const derivedInputFromTotal =
     rawTotal !== undefined && rawOutput !== undefined
@@ -299,20 +313,56 @@ function buildUsage(
     activeContextUsed > 0
       ? activeContextUsed
       : undefined
-  const inputTotal = rawInput ?? derivedInputFromTotal ?? fallbackContext
-  const cacheRead =
-    rawCacheRead !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheRead, inputTotal)
-      : rawCacheRead
-  const cacheWrite =
-    rawCacheWrite !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
-      : rawCacheWrite
+
+  // `agy acp` reports exclusive (non-cached) `inputTokens` alongside separate
+  // `cachedReadTokens` / `cachedWriteTokens`, such that
+  // `inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens === totalTokens`.
+  // Other ACP servers may report inclusive `inputTokens` (`inputTokens + outputTokens === totalTokens`).
+  // Detect exclusive semantics so cached tokens are neither clamped nor subtracted twice.
+  const cacheSum = Math.max(0, rawCacheRead ?? 0) + Math.max(0, rawCacheWrite ?? 0)
+  let isExclusiveInput = false
+  if (rawInput !== undefined && cacheSum > 0) {
+    if (derivedInputFromTotal !== undefined) {
+      isExclusiveInput =
+        Math.abs(rawInput + cacheSum - derivedInputFromTotal) <
+        Math.abs(rawInput - derivedInputFromTotal)
+    } else if (cacheSum > rawInput) {
+      isExclusiveInput = true
+    } else if (fallbackContext !== undefined && rawOutput !== undefined) {
+      const expectedInputFromContext = Math.max(0, fallbackContext - rawOutput)
+      isExclusiveInput =
+        Math.abs(rawInput + cacheSum - expectedInputFromContext) <
+        Math.abs(rawInput - expectedInputFromContext)
+    }
+  }
+
+  let inputTotal: number | undefined
+  let cacheRead: number | undefined
+  let cacheWrite: number | undefined
+  let noCache: number | undefined
+
+  if (isExclusiveInput && rawInput !== undefined) {
+    cacheRead = rawCacheRead !== undefined ? Math.max(0, rawCacheRead) : undefined
+    cacheWrite = rawCacheWrite !== undefined ? Math.max(0, rawCacheWrite) : undefined
+    noCache = Math.max(0, rawInput)
+    inputTotal = noCache + (cacheRead ?? 0) + (cacheWrite ?? 0)
+  } else {
+    inputTotal = rawInput ?? derivedInputFromTotal ?? fallbackContext
+    cacheRead =
+      rawCacheRead !== undefined && inputTotal !== undefined
+        ? Math.min(Math.max(0, rawCacheRead), inputTotal)
+        : rawCacheRead
+    cacheWrite =
+      rawCacheWrite !== undefined && inputTotal !== undefined
+        ? Math.min(Math.max(0, rawCacheWrite), Math.max(0, inputTotal - (cacheRead ?? 0)))
+        : rawCacheWrite
+    noCache =
+      inputTotal !== undefined
+        ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
+        : undefined
+  }
+
   const outputTotal = rawOutput
-  const noCache =
-    inputTotal !== undefined
-      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
-      : undefined
   const text =
     outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
   return {

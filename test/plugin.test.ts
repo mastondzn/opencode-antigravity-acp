@@ -2855,6 +2855,80 @@ describe("Token/context window usage reporting", () => {
     expect(finish?.usage.inputTokens.total).toBe(7777)
     await bridge.disposeAll()
   })
+
+  test("e) exclusive inputTokens from agy acp preserves full cacheRead/cacheWrite and total input", async () => {
+    // Captured from live `agy acp` 1.5.18 on Gemini 4 Neon (turn 3) and Claude Sonnet 5.5:
+    // inputTokens is non-cached only; inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens === totalTokens.
+    const cases = [
+      {
+        label: "gemini-exclusive",
+        usage: {
+          inputTokens: 2147,
+          outputTokens: 22,
+          cachedReadTokens: 8923,
+          cachedWriteTokens: 0,
+          thoughtTokens: 20,
+          totalTokens: 11092,
+        },
+        expected: { total: 11070, noCache: 2147, cacheRead: 8923, cacheWrite: 0, outTotal: 22, outText: 2, outReasoning: 20 },
+      },
+      {
+        label: "claude-exclusive",
+        usage: {
+          inputTokens: 7529,
+          outputTokens: 3,
+          cachedReadTokens: 8935,
+          cachedWriteTokens: 0,
+          thoughtTokens: 0,
+          totalTokens: 16467,
+        },
+        expected: { total: 16464, noCache: 7529, cacheRead: 8935, cacheWrite: 0, outTotal: 3, outText: 3, outReasoning: 0 },
+      },
+      {
+        label: "exclusive-smaller-cache-with-write",
+        usage: {
+          inputTokens: 10000,
+          outputTokens: 100,
+          cachedReadTokens: 2000,
+          cachedWriteTokens: 500,
+          totalTokens: 12600,
+        },
+        expected: { total: 12500, noCache: 10000, cacheRead: 2000, cacheWrite: 500, outTotal: 100, outText: 100, outReasoning: undefined },
+      },
+      {
+        label: "exclusive-without-totalTokens-cache-exceeds-input",
+        usage: {
+          inputTokens: 2000,
+          outputTokens: 50,
+          cachedReadTokens: 8000,
+        },
+        expected: { total: 10000, noCache: 2000, cacheRead: 8000, cacheWrite: undefined, outTotal: 50, outText: 50, outReasoning: undefined },
+      },
+    ]
+
+    for (const tc of cases) {
+      const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
+        onUpdate?.(sid, { sessionUpdate: "usage_update", used: tc.usage.totalTokens ?? 0 })
+        return { stopReason: "end_turn", usage: tc.usage }
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const res = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        headers: { "x-opencode-session-id": `ses-usage-e-${tc.label}` },
+      } as any)
+      const parts = await readAllParts(res.stream)
+      const finish = parts.find((p) => p.type === "finish")
+      expect(finish).toBeDefined()
+      expect(finish.usage.inputTokens.total).toBe(tc.expected.total)
+      expect(finish.usage.inputTokens.noCache).toBe(tc.expected.noCache)
+      expect(finish.usage.inputTokens.cacheRead).toBe(tc.expected.cacheRead)
+      expect(finish.usage.inputTokens.cacheWrite).toBe(tc.expected.cacheWrite)
+      expect(finish.usage.outputTokens.total).toBe(tc.expected.outTotal)
+      expect(finish.usage.outputTokens.text).toBe(tc.expected.outText)
+      expect(finish.usage.outputTokens.reasoning).toBe(tc.expected.outReasoning)
+      await bridge.disposeAll()
+    }
+  })
 })
 
 describe("Antigravity questions via OpenCode's question tool", () => {
