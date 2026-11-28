@@ -525,8 +525,10 @@ export class AcpProcess {
   private closed = false
   private exitNotified = false
   private binary: string
+  private readonly options: AcpProcessOptions
 
-  constructor(private readonly options: AcpProcessOptions) {
+  constructor(options: AcpProcessOptions) {
+    this.options = options
     const args = ["acp", "--stdio", "--process-per-session"]
     if (options.dangerouslySkipPermissions) {
       args.push("--dangerously-skip-permissions")

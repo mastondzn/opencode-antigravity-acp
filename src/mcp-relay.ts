@@ -45,8 +45,10 @@ export class McpRelayServer {
   private started = false
   private generation = 0
   private startPromise?: Promise<void>
+  private readonly handlers: McpRelayHandlers
 
-  constructor(private readonly handlers: McpRelayHandlers) {
+  constructor(handlers: McpRelayHandlers) {
+    this.handlers = handlers
     this.token = crypto.randomBytes(24).toString("hex")
   }
 

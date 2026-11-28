@@ -407,6 +407,8 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
 
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
+  private readonly ctx: Plugin.Context
+  private readonly defaultCwd: string
   private sessions = new Map<string, BridgeSession>()
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
   private onStateChanged?: (sessionID: string) => void
@@ -429,8 +431,8 @@ export class SessionBridgeManager {
   private warmedIdleSessions: string[] = []
 
   constructor(
-    private readonly ctx: Plugin.Context,
-    private readonly defaultCwd: string,
+    ctx: Plugin.Context,
+    defaultCwd: string,
     onStateChanged?: (sessionID: string) => void,
     options?: {
       readonly onCatalogChanged?: () => void
@@ -439,6 +441,8 @@ export class SessionBridgeManager {
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
     },
   ) {
+    this.ctx = ctx
+    this.defaultCwd = defaultCwd
     this.onStateChanged = onStateChanged
     this.onCatalogChanged = options?.onCatalogChanged
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
