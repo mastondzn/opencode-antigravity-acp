@@ -41,6 +41,13 @@ import {
   type NativeTranscriptEntry,
 } from "./native-subagents.js"
 import {
+  formatNativeToolResult,
+  mergeNativeToolCall,
+  normalizeNativeToolCall,
+  resolveShellToolName,
+  type NormalizedNativeToolCall,
+} from "./native-tools.js"
+import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
   type OpenCodeQuestion,
@@ -137,6 +144,8 @@ interface ActiveTurn {
   openReasoningId?: string
   partSeq: number
   readonly activeNativeTools: Map<string, string>
+  /** Normalized native tool metadata/input for `read` and `bash` rendering. */
+  activeNativeToolState?: Map<string, { normalized: NormalizedNativeToolCall; lastInputJson: string }>
   /** Searchable title/name/input of native tool calls, to find agy's ask_question call. */
   nativeToolText?: Map<string, string>
   readonly relayedUpdateIds: Set<string>
@@ -2367,11 +2376,24 @@ export class SessionBridgeManager {
         if (kind !== "tool_call") return
 
         this.closeOpenBlocks(turn)
-        displayName = `acp_${name}`
+        const rawInput = update.rawInput ?? update.args
+        const normalized = normalizeNativeToolCall({
+          name: update.name,
+          kind: update.kind,
+          title: update.title,
+          rawInput,
+          locations: update.locations,
+          shellToolName: resolveShellToolName(s.contextSnapshot?.tools),
+        })
+        displayName = normalized.toolName
         turn.activeNativeTools.set(callId, displayName)
-        const rawInput = update.rawInput ?? update.args ?? {}
-        const jsonInput = JSON.stringify(rawInput)
-        ;(turn.nativeToolText ??= new Map()).set(callId, `${name}\n${update.title ?? ""}\n${jsonInput}`)
+        const jsonInput = JSON.stringify(normalized.input)
+        ;(turn.activeNativeToolState ??= new Map()).set(callId, {
+          normalized,
+          lastInputJson: jsonInput,
+        })
+        const rawJsonInput = JSON.stringify(rawInput ?? {})
+        ;(turn.nativeToolText ??= new Map()).set(callId, `${name}\n${update.title ?? ""}\n${rawJsonInput}`)
         this.emitPart(turn, {
           type: "tool-input-start",
           id: callId,
@@ -2395,12 +2417,38 @@ export class SessionBridgeManager {
           providerExecuted: true,
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         })
+      } else {
+        const state = turn.activeNativeToolState?.get(callId)
+        if (state && state.normalized.kind !== "other") {
+          const merged = mergeNativeToolCall(state.normalized, {
+            title: update.title,
+            rawInput: update.rawInput ?? update.args,
+            locations: update.locations,
+          })
+          const mergedJson = JSON.stringify(merged.input)
+          if (mergedJson !== state.lastInputJson) {
+            state.normalized = merged
+            state.lastInputJson = mergedJson
+            this.emitPart(turn, {
+              type: "tool-call",
+              toolCallId: callId,
+              toolName: displayName,
+              input: mergedJson,
+              providerExecuted: true,
+              providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+            })
+          }
+        }
       }
 
       if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
+        const state = turn.activeNativeToolState?.get(callId)
         turn.activeNativeTools.delete(callId)
+        turn.activeNativeToolState?.delete(callId)
         const isError = status !== "completed"
-        const resultPayload = extractToolContentText(update)
+        const resultPayload = state
+          ? formatNativeToolResult(state.normalized, update.rawOutput, update, isError, s.cwd)
+          : extractToolContentText(update)
         this.emitPart(turn, {
           type: "tool-result",
           toolCallId: callId,
@@ -2712,6 +2760,7 @@ export class SessionBridgeManager {
     const toolName = turn.activeNativeTools.get(toolCallId)
     if (toolName === undefined) return
     turn.activeNativeTools.delete(toolCallId)
+    turn.activeNativeToolState?.delete(toolCallId)
     turn.relayedUpdateIds.add(toolCallId)
     this.emitPart(turn, {
       type: "tool-result",
@@ -2738,6 +2787,7 @@ export class SessionBridgeManager {
       })
     }
     turn.activeNativeTools.clear()
+    turn.activeNativeToolState?.clear()
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
@@ -2909,28 +2959,15 @@ export class SessionBridgeManager {
     if (entry.kind !== "tool" || entry.status === "running") return
     const input = entry.input as Record<string, unknown> | undefined
     const lower = entry.name.trim().toLowerCase()
-    let toolName = `acp_${entry.name.replace(/[^a-zA-Z0-9_-]/g, "_")}`
-    let toolInput: Record<string, unknown> = {
-      ...(input && typeof input === "object" ? input : { input }),
-    }
-    if (lower === "run_command" || lower === "bash" || lower === "shell") {
-      const command =
-        (typeof input?.CommandLine === "string" && input.CommandLine) ||
-        (typeof input?.command === "string" && input.command) ||
-        entry.name
-      toolName = "shell"
-      toolInput = {
-        command,
-        description: typeof input?.toolSummary === "string" ? input.toolSummary : command,
-      }
-    } else if (lower === "read_file" || lower === "view_file" || lower === "read") {
-      const filePath =
-        (typeof input?.Path === "string" && input.Path) ||
-        (typeof input?.AbsolutePath === "string" && input.AbsolutePath) ||
-        (typeof input?.path === "string" && input.path)
-      toolName = "read"
-      toolInput = filePath ? { path: filePath, filePath } : toolInput
-    } else if (lower === "grep_search" || lower === "find_by_name") {
+    const parentSession = this.sessions.get(replay.parentSessionID)
+    const normalized = normalizeNativeToolCall({
+      name: entry.name,
+      rawInput: input,
+      shellToolName: resolveShellToolName(parentSession?.contextSnapshot?.tools),
+    })
+    let toolName = normalized.toolName
+    let toolInput: Record<string, unknown> = normalized.input
+    if (normalized.kind === "other" && (lower === "grep_search" || lower === "find_by_name")) {
       const pattern =
         (typeof input?.Query === "string" && input.Query) ||
         (typeof input?.Pattern === "string" && input.Pattern) ||
@@ -2947,6 +2984,17 @@ export class SessionBridgeManager {
 
     const callId = `nt_${entry.id}`
     const jsonInput = JSON.stringify(toolInput)
+    const isError = entry.status === "failed"
+    const resultPayload =
+      normalized.kind !== "other"
+        ? formatNativeToolResult(
+            normalized,
+            entry.output,
+            { status: entry.status },
+            isError,
+            parentSession?.cwd ?? this.defaultCwd,
+          )
+        : (entry.output ?? (isError ? "Tool failed." : "Tool completed."))
     emit({
       type: "tool-input-start",
       id: callId,
@@ -2967,8 +3015,8 @@ export class SessionBridgeManager {
       type: "tool-result",
       toolCallId: callId,
       toolName,
-      result: entry.output ?? (entry.status === "failed" ? "Tool failed." : "Tool completed."),
-      isError: entry.status === "failed",
+      result: resultPayload as any,
+      isError,
       providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
     })
   }
