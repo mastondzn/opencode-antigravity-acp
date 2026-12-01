@@ -36,24 +36,16 @@ describe("native tool normalization", () => {
     })
   })
 
-  test("normalizes read_file with outside-cwd path keeping absolute title", () => {
+  test("formats read_file result as plain text so OpenCode 2.x does not JSON-wrap it", () => {
     const call = normalizeNativeToolCall({
       name: "view_file",
       rawInput: { AbsolutePath: "/etc/hosts" },
     })
     const result = formatNativeToolResult(call, "127.0.0.1 localhost", { status: "completed" }, false, "/repo")
-    expect(result).toEqual({
-      title: "/etc/hosts",
-      output: "127.0.0.1 localhost",
-      metadata: {
-        preview: "127.0.0.1 localhost",
-        truncated: false,
-        loaded: [],
-      },
-    })
+    expect(result).toBe("127.0.0.1 localhost")
   })
 
-  test("normalizes run_command with structured stdout/stderr/exitCode output and truncates metadata preview", () => {
+  test("formats run_command as plain text and strips Antigravity's command output wrapper", () => {
     const call = normalizeNativeToolCall({
       name: "run_command",
       rawInput: { CommandLine: "echo hi", toolSummary: "Print greeting" },
@@ -62,18 +54,45 @@ describe("native tool normalization", () => {
     expect(call.toolName).toBe("shell")
     expect(call.input).toEqual({ command: "echo hi", description: "Print greeting" })
 
-    const bigStdout = "a".repeat(35_000)
-    const result = formatNativeToolResult(
-      call,
-      { stdout: bigStdout, stderr: "warn", exitCode: 0 },
-      { status: "completed" },
-      false,
-    ) as any
-    expect(result.title).toBe("echo hi")
-    expect(result.output).toBe(`${bigStdout}\nwarn`)
-    expect(result.metadata.exit).toBe(0)
-    expect(result.metadata.output.startsWith("...\n\n")).toBe(true)
-    expect(result.metadata.output.length).toBeLessThanOrEqual(30_010)
+    // Structured stdout/stderr object flattens to plain text
+    expect(
+      formatNativeToolResult(
+        call,
+        { stdout: "hi", stderr: "warn", exitCode: 0 },
+        { status: "completed" },
+        false,
+      ),
+    ).toBe("hi\nwarn")
+
+    // Antigravity's timestamp + exit code + Command output wrapper is stripped
+    expect(
+      formatNativeToolResult(
+        call,
+        "Created At: 2026-12-01T22:19:47+02:00\nCompleted At: 2026-12-01T22:19:49+02:00\nCommand exited with code 128.\n\nCommand output:\nfatal: cannot change to '/repo': No such file or directory\n",
+        { status: "completed" },
+        false,
+      ),
+    ).toBe("fatal: cannot change to '/repo': No such file or directory")
+
+    // Non-zero exit with empty output falls back to concise exit code line
+    expect(
+      formatNativeToolResult(
+        call,
+        "Created At: 2026-12-01T22:19:47+02:00\nCompleted At: 2026-12-01T22:19:49+02:00\nCommand exited with code 1.\n",
+        { status: "completed" },
+        false,
+      ),
+    ).toBe("Command exited with code 1")
+
+    // Zero exit with empty output returns empty string
+    expect(
+      formatNativeToolResult(
+        call,
+        "Created At: 2026-12-01T22:19:47+02:00\nCompleted At: 2026-12-01T22:19:49+02:00\nCommand exited with code 0.\n",
+        { status: "completed" },
+        false,
+      ),
+    ).toBe("")
   })
 
   test("merges delayed command input on tool_call_update without dropping existing fields", () => {

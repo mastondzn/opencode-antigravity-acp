@@ -1,4 +1,3 @@
-import path from "node:path"
 import type { AcpSessionUpdate } from "./acp-client.js"
 
 export type NativeToolKind = "read" | "bash" | "other"
@@ -15,7 +14,6 @@ export interface NormalizedNativeToolCall {
 const READ_TOOL_NAMES = new Set(["read_file", "view_file", "read"])
 const SHELL_TOOL_NAMES = new Set(["run_command", "bash", "shell"])
 const GENERIC_SHELL_TITLES = new Set(["run_command", "bash", "shell", "execute", "tool"])
-const MAX_BASH_METADATA_OUTPUT = 30_000
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -61,19 +59,18 @@ function sanitizeFallbackName(name: string): string {
   return `acp_${cleaned || "tool"}`
 }
 
-function relativeDisplayPath(filePath: string | undefined, cwd: string | undefined): string | undefined {
-  if (!filePath) return undefined
-  if (!cwd) return filePath
-  const absolute = path.isAbsolute(filePath) ? filePath : path.resolve(cwd, filePath)
-  const rel = path.relative(cwd, absolute)
-  if (!rel) return "."
-  if (rel.startsWith("..")) return filePath
-  return rel
-}
-
-function previewBashOutput(text: string): string {
-  if (text.length <= MAX_BASH_METADATA_OUTPUT) return text
-  return "...\n\n" + text.slice(-MAX_BASH_METADATA_OUTPUT)
+function cleanBashOutput(text: string, exitCode?: number): string {
+  const normalized = text.replace(/\r\n/g, "\n")
+  const match = normalized.match(
+    /^(?:Created At:[^\n]*\n)?(?:Completed At:[^\n]*\n)?Command exited with code (-?\d+)\.(?:\n+Command output:\n?([\s\S]*)|\s*)$/,
+  )
+  if (!match) return text
+  const parsedExit = Number.parseInt(match[1]!, 10)
+  const body = (match[2] ?? "").replace(/^\n+|\n+$/g, "")
+  if (body.length > 0) return body
+  const code = Number.isFinite(parsedExit) ? parsedExit : exitCode
+  if (code !== undefined && code !== 0) return `Command exited with code ${code}`
+  return ""
 }
 
 function extractOutputText(rawOutput: unknown, update?: Pick<AcpSessionUpdate, "content">): string | undefined {
@@ -293,55 +290,38 @@ export function mergeNativeToolCall(
 }
 
 /**
- * Formats a completed `read` or `bash` tool result into OpenCode's native
- * `{ title, output, metadata }` shape so TUI, CLI, Web/Desktop, and OpenChamber
- * render output and titles identically to native OpenCode tools.
+ * Formats a completed `read` or `bash` tool result as a plain string.
  *
- * Errors and unmapped (`other`) tools return their plain payload.
+ * In OpenCode 2.x, provider-executed `tool-result` payloads are stored
+ * verbatim via `ToolOutput.fromResultValue` rather than unpacked from a
+ * `{ title, output, metadata }` envelope — returning an object causes
+ * OpenChamber to render a JSON inspector instead of plain terminal output.
+ *
+ * For `bash`, Antigravity's `Created At / Completed At / Command exited /
+ * Command output:` wrapper is also stripped so only the command output shows.
  */
 export function formatNativeToolResult(
   call: NormalizedNativeToolCall,
   rawOutput: unknown,
   update: Pick<AcpSessionUpdate, "status" | "title" | "content">,
   isError: boolean,
-  cwd?: string,
+  _cwd?: string,
 ): unknown {
   const outputText = extractOutputText(rawOutput, update)
   if (isError) {
+    if (call.kind === "bash" && outputText !== undefined) {
+      return cleanBashOutput(outputText, extractExitCode(rawOutput, outputText))
+    }
     return outputText ?? { status: update.status ?? "failed" }
   }
 
   if (call.kind === "read") {
-    const output = outputText ?? ""
-    const title =
-      relativeDisplayPath(call.filePath, cwd) ??
-      firstNonEmptyString(update.title) ??
-      call.toolName
-    return {
-      title,
-      output,
-      metadata: {
-        preview: output.split("\n").slice(0, 20).join("\n"),
-        truncated: false,
-        loaded: [],
-      },
-    }
+    return outputText ?? ""
   }
 
   if (call.kind === "bash") {
-    const output = outputText ?? ""
-    const exitCode = extractExitCode(rawOutput, outputText)
-    const title = call.command ?? call.description ?? firstNonEmptyString(update.title) ?? call.toolName
-    return {
-      title,
-      output,
-      metadata: {
-        output: previewBashOutput(output),
-        ...(call.command ? { command: call.command } : {}),
-        ...(call.description ? { description: call.description } : {}),
-        ...(exitCode !== undefined ? { exit: exitCode } : {}),
-      },
-    }
+    if (outputText === undefined) return ""
+    return cleanBashOutput(outputText, extractExitCode(rawOutput, outputText))
   }
 
   if (rawOutput !== undefined) return rawOutput

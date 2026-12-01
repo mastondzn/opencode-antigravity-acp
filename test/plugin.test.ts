@@ -217,22 +217,13 @@ describe("SessionBridgeManager native ACP tool results", () => {
     ])
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results.map((p) => [p.toolCallId, p.toolName, p.result, p.isError])).toEqual([
-      [
-        "read",
-        "read",
-        {
-          title: "src/index.ts",
-          output: "file text",
-          metadata: { preview: "file text", truncated: false, loaded: [] },
-        },
-        false,
-      ],
+      ["read", "read", "file text", false],
       ["run", "bash", "command failed", true],
       ["other", "acp_manage_task", "ok", false],
     ])
   })
 
-  test("renders completed run_command with native bash input, title, output, and metadata", async () => {
+  test("renders completed run_command with native bash input and clean plain-text output", async () => {
     const parts = await streamToolUpdates([
       {
         sessionUpdate: "tool_call",
@@ -250,7 +241,8 @@ describe("SessionBridgeManager native ACP tool results", () => {
         sessionUpdate: "tool_call_update",
         toolCallId: "run",
         status: "completed",
-        rawOutput: "Command exited with code 0.\n\nCommand output:\non branch feat-read-file",
+        rawOutput:
+          "Created At: 2026-12-01T22:19:47+02:00\nCompleted At: 2026-12-01T22:19:49+02:00\nCommand exited with code 0.\n\nCommand output:\non branch feat-read-file",
       },
     ])
 
@@ -271,16 +263,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
       toolCallId: "run",
       toolName: "bash",
       isError: false,
-      result: {
-        title: "git status",
-        output: "Command exited with code 0.\n\nCommand output:\non branch feat-read-file",
-        metadata: {
-          output: "Command exited with code 0.\n\nCommand output:\non branch feat-read-file",
-          command: "git status",
-          description: "Git status check",
-          exit: 0,
-        },
-      },
+      result: "on branch feat-read-file",
     })
   })
 
@@ -314,11 +297,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
       toolCallId: "read",
       toolName: "read",
       isError: false,
-      result: {
-        title: "README.md",
-        output: "5: # Title",
-        metadata: { preview: "5: # Title", truncated: false, loaded: [] },
-      },
+      result: "5: # Title",
     })
   })
 
@@ -349,11 +328,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
     expect(results[0]).toMatchObject({
       toolCallId: "read",
       toolName: "read",
-      result: {
-        title: "read",
-        output: "file text",
-        metadata: { preview: "file text", truncated: false, loaded: [] },
-      },
+      result: "file text",
       isError: false,
     })
   })
@@ -3333,7 +3308,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
       ["ask", false],
       ["run", false],
     ])
-    expect(results[1].result).toMatchObject({ output: "done", metadata: { output: "done" } })
+    expect(results[1].result).toBe("done")
     // The question is dispatched only after the other tool finished.
     const questionIndex = parts.findIndex((p) => p.type === "tool-call" && p.toolName === "question")
     expect(questionIndex).toBeGreaterThan(parts.indexOf(results[1]))
