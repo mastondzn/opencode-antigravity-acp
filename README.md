@@ -1,7 +1,6 @@
 # opencode-antigravity-acp
 
-[![npm](https://img.shields.io/npm/v/opencode-antigravity-acp.svg)](https://www.npmjs.com/package/opencode-antigravity-acp)
-[![CI](https://github.com/system1970/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/system1970/opencode-antigravity-acp/actions/workflows/ci.yml)
+[![CI](https://github.com/mastondzn/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/mastondzn/opencode-antigravity-acp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 Use your **Antigravity subscription models** inside **OpenCode Desktop & CLI** through Google's official local `agy acp` stdio protocol — seamless cross-model & same-process model switching via plain-text-only handoff, Code Mode by default, with Pure ACP opt-out.
@@ -89,21 +88,21 @@ This plugin follows the same official-harness architecture used by tools like **
 
 ## Installation
 
-### Option 1: Install via OpenCode CLI (Recommended)
+### Option 1: Install from GitHub (Recommended)
 
 ```bash
-opencode plugin add opencode-antigravity-acp
+opencode plugin add 'git+https://github.com/mastondzn/opencode-antigravity-acp.git'
 opencode service restart
 ```
 
-*(You can also install directly from GitHub via `opencode plugin add github:system1970/opencode-antigravity-acp`.)*
+Use `git+https://`, not `git:https://`.
 
 ### Option 2: Clone into OpenCode's Auto-Discovered Plugin Folder
 
 OpenCode v2 automatically discovers local plugins placed under `~/.config/opencode/plugins/` (no build step required — the compiled `dist/gui-experimental.cjs` bundle is included):
 
 ```bash
-git clone https://github.com/system1970/opencode-antigravity-acp ~/.config/opencode/plugins/opencode-antigravity-acp
+git clone https://github.com/mastondzn/opencode-antigravity-acp ~/.config/opencode/plugins/opencode-antigravity-acp
 opencode service restart
 ```
 
@@ -135,7 +134,7 @@ When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above t
 bun install
 bun run typecheck
 bun test
-bun run build
+bun run build:gui
 ```
 
 ## Contributing & Security
