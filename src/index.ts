@@ -7,7 +7,9 @@ import {
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
 import { AcpRpc } from "./rpc.js"
-import { SessionBridgeManager } from "./session-bridge.js"
+import { COMPACTION_DISABLED_SUMMARY, SessionBridgeManager } from "./session-bridge.js"
+
+const DEFAULT_CONTEXT_WINDOW = 1_048_576
 
 export function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
@@ -36,10 +38,10 @@ export function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeG
     status: "active",
     enabled: true,
     limit: {
-      // 0 marks the context window as unmanaged by OpenCode: disables
-      // automatic/background compaction and hides the inaccurate context %
-      // readout (`agy acp` manages its own context window internally).
-      context: 0,
+      context:
+        typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0
+          ? Math.round(m.contextWindow)
+          : DEFAULT_CONTEXT_WINDOW,
       output: 65536,
     },
   }))
@@ -163,6 +165,22 @@ export default Plugin.define({
             if (input.result) return
             const derived = summarizeTitleFromMessages(input.messages as any[])
             if (derived) input.result = derived
+          }),
+        { providerID: ACP_PROVIDER_ID as any },
+      )
+
+      // Antigravity (`agy acp`) manages its own server-side context window and
+      // internal compaction. If OpenCode invokes compaction (e.g. manual `/compact`
+      // or overflow), short-circuit via the hook so it completes cleanly without
+      // spawning `agy acp` or failing OpenCode's summary template validation.
+      yield* ctx.session.hook(
+        "compaction",
+        (input) =>
+          Effect.sync(() => {
+            if (input.result) return
+            input.result = {
+              summary: COMPACTION_DISABLED_SUMMARY,
+            }
           }),
         { providerID: ACP_PROVIDER_ID as any },
       )

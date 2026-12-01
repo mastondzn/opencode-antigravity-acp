@@ -214,6 +214,7 @@ interface BridgeSession {
   acpSessionId?: string
   proc?: AcpProcess
   lastModelId?: string
+  lastBaseModelId?: string
   lastModeApplied?: AcpMode
   lastError: string | null
   lastTitleSent?: string
@@ -336,15 +337,45 @@ function isValidCatalog(raw: unknown): raw is readonly AcpDiscoveredModel[] {
   )
 }
 
-function normalizeCatalog(models: readonly AcpDiscoveredModel[]): readonly AcpDiscoveredModel[] {
-  return models.map((m) => ({
-    ...m,
-    family: m.family || m.id,
-  }))
+/**
+ * Template-compliant summary returned when OpenCode compaction is invoked on
+ * an Antigravity ACP model. Includes a valid OpenCode summary heading so even
+ * a direct `doStream` fallback satisfies `SUMMARY_TEMPLATE` validation without
+ * triggering a retry or template-mismatch error.
+ */
+export const COMPACTION_DISABLED_SUMMARY =
+  "## Important Context\n- OpenCode compaction is disabled for Antigravity ACP models because Antigravity manages its own context window."
+
+function normalizeCatalog(
+  models: readonly AcpDiscoveredModel[],
+  existing?: readonly AcpDiscoveredModel[],
+): readonly AcpDiscoveredModel[] {
+  const existingWindows = new Map<string, number>()
+  if (existing) {
+    for (const m of existing) {
+      if (typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0) {
+        existingWindows.set(m.id, Math.round(m.contextWindow))
+      }
+    }
+  }
+  return models.map((m) => {
+    const ownWindow =
+      typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0
+        ? Math.round(m.contextWindow)
+        : undefined
+    const contextWindow = ownWindow ?? existingWindows.get(m.id)
+    return {
+      ...m,
+      family: m.family || m.id,
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+    }
+  })
 }
 
 function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
-  return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
+  return JSON.stringify(
+    models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants, m.contextWindow ?? null]),
+  )
 }
 
 function buildUsage(
@@ -373,7 +404,7 @@ function buildUsage(
     asNum(r?.cache_write_input_tokens) ??
     asNum(r?.cacheCreationInputTokens) ??
     asNum(r?.cache_creation_input_tokens)
-  const reasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens)
+  const rawReasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens)
   const derivedInputFromTotal =
     rawTotal !== undefined && rawOutput !== undefined
       ? Math.max(0, rawTotal - rawOutput)
@@ -382,7 +413,7 @@ function buildUsage(
     typeof activeContextUsed === "number" &&
     Number.isFinite(activeContextUsed) &&
     activeContextUsed > 0
-      ? activeContextUsed
+      ? Math.round(activeContextUsed)
       : undefined
 
   // `agy acp` reports exclusive (non-cached) `inputTokens` alongside separate
@@ -433,9 +464,66 @@ function buildUsage(
         : undefined
   }
 
-  const outputTotal = rawOutput
-  const text =
+  let outputTotal = rawOutput
+  let reasoning = rawReasoning
+  let text =
     outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
+
+  // Reconcile `PromptResponse.usage` against `usage_update.used` when available.
+  // In ACP, `usage_update.used` reports the current context window occupancy,
+  // whereas `PromptResponse.usage` sums all internal LLM calls across a
+  // multi-step tool turn (re-counting cached context on every tool step).
+  // OpenCode computes context % and auto-compaction directly from
+  // `input + cache.read + cache.write + output + reasoning`, so reporting the
+  // cumulative turn sum inflates context % by N× and triggers premature compaction.
+  if (fallbackContext !== undefined && (inputTotal !== undefined || outputTotal !== undefined)) {
+    const rawCombined = (inputTotal ?? 0) + (outputTotal ?? 0)
+    if (rawCombined > fallbackContext) {
+      const scaleInputBreakdown = (targetInput: number) => {
+        if (inputTotal !== undefined && inputTotal > 0) {
+          const scale = targetInput / inputTotal
+          cacheRead =
+            cacheRead !== undefined
+              ? Math.min(targetInput, Math.round(cacheRead * scale))
+              : undefined
+          cacheWrite =
+            cacheWrite !== undefined
+              ? Math.min(Math.max(0, targetInput - (cacheRead ?? 0)), Math.round(cacheWrite * scale))
+              : undefined
+          noCache = Math.max(0, targetInput - (cacheRead ?? 0) - (cacheWrite ?? 0))
+        } else {
+          cacheRead = undefined
+          cacheWrite = undefined
+          noCache = targetInput
+        }
+        inputTotal = targetInput
+      }
+
+      if (outputTotal === undefined || outputTotal < fallbackContext) {
+        scaleInputBreakdown(fallbackContext - (outputTotal ?? 0))
+      } else {
+        // Rare edge case: cumulative output across many tool steps exceeds current context.
+        // Scale both proportionally while keeping inputTotal >= 1 when input was present
+        // so OpenCode still recognizes a measured prompt.
+        const targetInput =
+          inputTotal !== undefined && inputTotal > 0
+            ? Math.max(1, Math.min(fallbackContext, Math.round((fallbackContext * inputTotal) / rawCombined)))
+            : 0
+        const targetOutput = Math.max(0, fallbackContext - targetInput)
+        scaleInputBreakdown(targetInput)
+        if (outputTotal > 0 && reasoning !== undefined) {
+          reasoning = Math.min(targetOutput, Math.round((reasoning * targetOutput) / outputTotal))
+        }
+        outputTotal = targetOutput
+        text = Math.max(0, outputTotal - (reasoning ?? 0))
+      }
+    } else if (rawCombined < fallbackContext) {
+      const extra = fallbackContext - rawCombined
+      inputTotal = (inputTotal ?? 0) + extra
+      noCache = (noCache ?? 0) + extra
+    }
+  }
+
   return {
     inputTokens: {
       total: inputTotal,
@@ -670,7 +758,7 @@ export class SessionBridgeManager {
     if (!sharedDiscoveryPromise) {
       sharedDiscoveryPromise = (async () => {
         const discovered = await this.discoverModelsFn(this.defaultCwd)
-        const normalized = normalizeCatalog(discovered)
+        const normalized = normalizeCatalog(discovered, sharedCatalog ?? this.catalog)
         if (normalized.length > 0) {
           const updatedAt = Date.now()
           sharedCatalog = normalized
@@ -692,6 +780,23 @@ export class SessionBridgeManager {
     this.catalog = normalized
     const changed = prevSig !== catalogSignature(normalized)
     return { models: normalized, changed }
+  }
+
+  private recordModelContextWindow(baseModelId: string | undefined, size: number): void {
+    if (!baseModelId || !Number.isFinite(size) || size <= 0) return
+    const nextSize = Math.round(size)
+    const idx = this.catalog.findIndex((m) => m.id === baseModelId)
+    if (idx < 0) return
+    if (this.catalog[idx]!.contextWindow === nextSize) return
+    const updated = this.catalog.map((m, i) => (i === idx ? { ...m, contextWindow: nextSize } : m))
+    const updatedAt = Date.now()
+    this.catalog = updated
+    sharedCatalog = updated
+    sharedCatalogUpdatedAt = updatedAt
+    void this.persistCatalog(updated, updatedAt)
+    if (!this.disposed) {
+      this.onCatalogChanged?.()
+    }
   }
 
   async refreshModelsInBackground(): Promise<boolean> {
@@ -1724,7 +1829,7 @@ export class SessionBridgeManager {
         }
 
         if (res?.models?.availableModels?.length || res?.configOptions?.length) {
-          const live = normalizeCatalog(buildModelCatalog(res))
+          const live = normalizeCatalog(buildModelCatalog(res), this.catalog)
           if (live.length > 0 && catalogSignature(live) !== catalogSignature(this.catalog)) {
             const updatedAt = Date.now()
             this.catalog = live
@@ -2250,8 +2355,11 @@ export class SessionBridgeManager {
     }
 
     if (kind === "usage_update") {
-      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
+      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
         s.lastContextUsed = update.used
+      }
+      if (typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0) {
+        this.recordModelContextWindow(s.lastBaseModelId, update.size)
       }
       return
     }
@@ -3380,7 +3488,7 @@ export class SessionBridgeManager {
         if (requestKind === "compaction") {
           return {
             stream: bridge.createImmediateTextStream(
-              "OpenCode compaction is disabled for Antigravity ACP models because Antigravity manages its own context window.",
+              COMPACTION_DISABLED_SUMMARY,
               "compaction_disabled",
             ),
           }
@@ -3642,6 +3750,7 @@ export class SessionBridgeManager {
           const selectionKey = configOptionThought
             ? `${target.acpModelId}#${configOptionThought}`
             : target.acpModelId
+          s.lastBaseModelId = target.baseModelId
           if (s.lastModelId === selectionKey) return
           const sameBaseModel = s.lastModelId?.startsWith(`${target.acpModelId}#`)
           if (!sameBaseModel) {

@@ -3055,6 +3055,88 @@ describe("Token/context window usage reporting", () => {
       await bridge.disposeAll()
     }
   })
+
+  test("f) multi-step turn reconciles cumulative PromptResponse.usage down to usage_update.used and ignores trailing used:0", async () => {
+    const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
+      // Simulate 10 internal tool steps: context grows to 85k, then a trailing
+      // used:0 notification arrives, while PromptResponse.usage sums all 10 calls.
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 50_000, size: 1_048_576 })
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 85_000, size: 1_048_576 })
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 0, size: 1_048_576 })
+      return {
+        stopReason: "end_turn",
+        usage: {
+          inputTokens: 40_000,
+          cachedReadTokens: 800_000,
+          cachedWriteTokens: 0,
+          outputTokens: 5_000,
+          thoughtTokens: 2_000,
+          totalTokens: 845_000,
+        },
+      }
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "run 10 tools" }] }],
+      headers: { "x-opencode-session-id": "ses-usage-f-multistep" },
+    } as any)
+    const parts = await readAllParts(res.stream)
+    const finish = parts.find((p) => p.type === "finish")
+    expect(finish).toBeDefined()
+    expect(finish.usage.inputTokens.total).toBe(80_000)
+    expect(finish.usage.outputTokens.total).toBe(5_000)
+    expect(finish.usage.outputTokens.text).toBe(3_000)
+    expect(finish.usage.outputTokens.reasoning).toBe(2_000)
+    expect(
+      (finish.usage.inputTokens.noCache ?? 0) +
+        (finish.usage.inputTokens.cacheRead ?? 0) +
+        (finish.usage.inputTokens.cacheWrite ?? 0),
+    ).toBe(80_000)
+    expect(finish.usage.inputTokens.total + finish.usage.outputTokens.total).toBe(85_000)
+    await bridge.disposeAll()
+  })
+
+  test("g) usage_update.size learns model contextWindow and triggers catalog reload once", async () => {
+    let catalogChanges = 0
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      onCatalogChanged: () => {
+        catalogChanges++
+      },
+      createProc: ({ onUpdate }) =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "acp-size-1" }),
+          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+          setModel: async () => {},
+          setMode: async () => {},
+          setConfigOption: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {},
+          cancel: async () => {},
+          prompt: async (sid: string) => {
+            onUpdate?.(sid, { sessionUpdate: "usage_update", used: 42_000, size: 200_000 })
+            onUpdate?.(sid, { sessionUpdate: "usage_update", used: 45_000, size: 200_000 })
+            return { stopReason: "end_turn" }
+          },
+          dispose: async () => {},
+        }) as any,
+    })
+    const lm = bridge.createLanguageModel("claude-sonnet-5-5")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      headers: { "x-opencode-session-id": "ses-usage-g-size" },
+    } as any)
+    await readAllParts(res.stream)
+    expect(catalogChanges).toBe(1)
+    const entries = buildModelEntries(bridge.getModels(), "gen-size")
+    const claude = entries.find((e) => e.id === "claude-sonnet-5-5")
+    const gemini = entries.find((e) => e.id === "gemini-4-neon")
+    expect(claude?.limit.context).toBe(200_000)
+    expect(gemini?.limit.context).toBe(1_048_576)
+    await bridge.disposeAll()
+  })
 })
 
 describe("Antigravity questions via OpenCode's question tool", () => {
@@ -3327,16 +3409,18 @@ describe("Antigravity questions via OpenCode's question tool", () => {
 })
 
 describe("OpenCode compaction disabled for Antigravity ACP", () => {
-  test("buildModelEntries sets limit.context to 0 to disable auto-compaction and hide context %", () => {
-    const entries = buildModelEntries(FALLBACK_MODELS, "gen-test")
+  test("buildModelEntries uses learned contextWindow when present and defaults to 1M otherwise", () => {
+    const withCustom = FALLBACK_MODELS.map((m, i) => (i === 0 ? { ...m, contextWindow: 200_000 } : m))
+    const entries = buildModelEntries(withCustom, "gen-test")
     expect(entries.length).toBeGreaterThan(0)
-    for (const entry of entries) {
-      expect(entry.limit.context).toBe(0)
+    expect(entries[0]!.limit.context).toBe(200_000)
+    for (const entry of entries.slice(1)) {
+      expect(entry.limit.context).toBe(1_048_576)
       expect(entry.limit.output).toBe(65536)
     }
   })
 
-  test("doStream short-circuits compaction requests without spawning agy acp", async () => {
+  test("doStream short-circuits compaction requests with template-compliant summary without spawning agy acp", async () => {
     let spawnCount = 0
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: () => {
@@ -3360,6 +3444,7 @@ describe("OpenCode compaction disabled for Antigravity ACP", () => {
     const finish = parts.find((p) => p.type === "finish")
     expect(spawnCount).toBe(0)
     expect(bridge.hasSession("ses-compact-disabled")).toBe(false)
+    expect(text).toContain("## Important Context")
     expect(text).toContain("OpenCode compaction is disabled")
     expect(finish?.finishReason).toEqual({ unified: "stop", raw: "compaction_disabled" })
     expect(finish?.providerMetadata?.["antigravity-acp"]?.localStatus).toBe(true)

@@ -82,6 +82,8 @@ export interface AcpDiscoveredModel {
     readonly configOptionOnly?: boolean
   }[]
   readonly defaultAcpModelId: string
+  /** Learned context window size in tokens (from `usage_update.size`). */
+  readonly contextWindow?: number
 }
 
 export interface AcpMcpServerHttp {
