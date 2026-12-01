@@ -148,6 +148,14 @@ interface ActiveTurn {
    * `subagent` part, so it looks and opens like a regular subagent.
    */
   nativeSubagentCalls?: Map<string, NativeSubagentCall>
+  /** Native subagent replays that outlived an early background-subagent turn detach. */
+  detachedSubagentReplays?: Set<NativeSubagentReplay>
+  /** True after assistant text arrived following a native subagent launch in the current stream. */
+  sawTextAfterSubagentLaunch?: boolean
+  /** Debounce timer that finishes Turn 1 once the parent pauses waiting on a background subagent. */
+  backgroundDetachTimer?: ReturnType<typeof setTimeout>
+  /** True while Turn 1 closed early and `proc.prompt` is still waiting for the subagent's wakeup. */
+  detachedForBackgroundSubagent?: boolean
   finalized?: boolean
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
@@ -269,6 +277,13 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
+
+/**
+ * Quiet period after the parent emits its initial "spawned a subagent..." text
+ * before Turn 1 closes so the user receives that message immediately while
+ * `agy acp` keeps `session/prompt` open waiting for the background subagent.
+ */
+const BACKGROUND_SUBAGENT_DETACH_MS = 1_500
 
 /**
  * Maps a model ID to its upstream quota pool. Claude & GPT models share one
@@ -532,6 +547,7 @@ export class SessionBridgeManager {
   private nativeSubagentChildren = new Set<string>()
   /** Native child conversations already assigned to a task, so siblings never double-claim. */
   private claimedSubagentConversations = new Set<string>()
+  private readonly backgroundSubagentDetachMs: number
 
   constructor(
     ctx: Plugin.Context,
@@ -542,6 +558,8 @@ export class SessionBridgeManager {
       readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
+      /** Quiet period before detaching Turn 1 while a background native subagent runs. */
+      readonly backgroundSubagentDetachMs?: number
     },
   ) {
     this.ctx = ctx
@@ -550,6 +568,8 @@ export class SessionBridgeManager {
     this.onCatalogChanged = options?.onCatalogChanged
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
+    this.backgroundSubagentDetachMs =
+      options?.backgroundSubagentDetachMs ?? BACKGROUND_SUBAGENT_DETACH_MS
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
@@ -1025,7 +1045,7 @@ export class SessionBridgeManager {
       starting: Boolean(s?.startLock),
       acpSessionId: s?.acpSessionId ?? null,
       connected: Boolean(s?.proc && !s.proc.isClosed && s.acpSessionId),
-      busy: Boolean(s?.activeTurn),
+      busy: Boolean(s?.activeTurn && !s.activeTurn.detachedForBackgroundSubagent),
       modelCount: this.catalog.length,
       relayedToolCount: s?.contextSnapshot?.mcpDescriptors.length ?? 0,
       lastError: s?.lastError ?? null,
@@ -1233,6 +1253,7 @@ export class SessionBridgeManager {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
     }
+    this.clearBackgroundDetachTimer(turn)
     // NOTE: do NOT detach the controller here — finishControllerWithError
     // detaches it itself after enqueueing the error + close. Detaching first
     // would orphan the stream: the error would sit in bufferedParts and any
@@ -1280,6 +1301,7 @@ export class SessionBridgeManager {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
     }
+    this.clearBackgroundDetachTimer(turn)
     for (const call of turn.pendingMcpCalls.values()) {
       if (!call.resolved) {
         call.resolved = true
@@ -1788,6 +1810,7 @@ export class SessionBridgeManager {
         clearTimeout(turn.flushTimer)
         turn.flushTimer = undefined
       }
+      this.clearBackgroundDetachTimer(turn)
       this.finishAllNativeSubagents(turn, "process-exited")
       this.finishControllerWithError(
         turn,
@@ -2067,6 +2090,7 @@ export class SessionBridgeManager {
     // Remaining open native tools block the normal flush. A question with no
     // identifiable native call may still ask the user, so it is not dropped.
     if (turn.activeNativeTools.size > 0 && !bypass) return
+    this.clearBackgroundDetachTimer(turn)
     if (settleIds.size === 0) this.closeOpenBlocks(turn)
 
     for (const call of unsent) {
@@ -2229,6 +2253,7 @@ export class SessionBridgeManager {
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
+      this.clearBackgroundDetachTimer(turn)
       if (turn.openTextId) {
         const tid = turn.openTextId
         turn.openTextId = undefined
@@ -2332,6 +2357,10 @@ export class SessionBridgeManager {
         id: turn.openTextId,
         delta: text,
       })
+      if (this.hasNativeSubagentPendingOrRunning(turn)) {
+        turn.sawTextAfterSubagentLaunch = true
+        this.scheduleBackgroundSubagentDetach(s, turn)
+      }
       return
     }
 
@@ -2366,6 +2395,7 @@ export class SessionBridgeManager {
         }
         if (kind !== "tool_call") return
 
+        this.clearBackgroundDetachTimer(turn)
         this.closeOpenBlocks(turn)
         displayName = `acp_${name}`
         turn.activeNativeTools.set(callId, displayName)
@@ -2424,6 +2454,8 @@ export class SessionBridgeManager {
     acpToolCallId: string,
     launches: readonly NativeSubagentLaunch[],
   ): void {
+    this.clearBackgroundDetachTimer(turn)
+    turn.sawTextAfterSubagentLaunch = false
     this.closeOpenBlocks(turn)
     turn.relayedUpdateIds.add(acpToolCallId)
     const tasks = launches.map((launch, index) => ({
@@ -2544,6 +2576,14 @@ export class SessionBridgeManager {
           ),
         ),
       )
+      if (
+        s.activeTurn === turn &&
+        !turn.finalized &&
+        !turn.detachedForBackgroundSubagent &&
+        turn.sawTextAfterSubagentLaunch
+      ) {
+        this.scheduleBackgroundSubagentDetach(s, turn)
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.diag(s, "native subagent: could not create the child session", message, {
@@ -2619,16 +2659,147 @@ export class SessionBridgeManager {
     if (turn && task) this.finishNativeSubagentTask(turn, task, { finalText, error })
   }
 
+  private clearBackgroundDetachTimer(turn: ActiveTurn): void {
+    if (turn.backgroundDetachTimer) {
+      clearTimeout(turn.backgroundDetachTimer)
+      turn.backgroundDetachTimer = undefined
+    }
+  }
+
+  private hasRunningNativeSubagentReplay(turn: ActiveTurn): boolean {
+    for (const call of turn.nativeSubagentCalls?.values() ?? []) {
+      for (const task of call.tasks) {
+        if (!task.completed && task.emitted && task.replay && !task.replay.finished) {
+          return true
+        }
+      }
+    }
+    for (const replay of turn.detachedSubagentReplays ?? []) {
+      if (!replay.finished) return true
+    }
+    return false
+  }
+
+  private hasNativeSubagentPendingOrRunning(turn: ActiveTurn): boolean {
+    if (turn.nativeSubagentCalls && turn.nativeSubagentCalls.size > 0) return true
+    for (const replay of turn.detachedSubagentReplays ?? []) {
+      if (!replay.finished) return true
+    }
+    return false
+  }
+
+  private scheduleBackgroundSubagentDetach(s: BridgeSession, turn: ActiveTurn): void {
+    this.clearBackgroundDetachTimer(turn)
+    if (
+      this.disposed ||
+      s.activeTurn !== turn ||
+      !turn.controller ||
+      turn.promptSettled ||
+      turn.abortedOnApiError ||
+      turn.finalized ||
+      turn.detachedForBackgroundSubagent
+    ) {
+      return
+    }
+    turn.backgroundDetachTimer = setTimeout(() => {
+      turn.backgroundDetachTimer = undefined
+      this.detachTurnForBackgroundSubagent(s, turn)
+    }, this.backgroundSubagentDetachMs)
+  }
+
+  /**
+   * `agy acp` holds `session/prompt` open while a background native subagent
+   * runs, so without detaching Turn 1 the user never receives the parent's
+   * initial "spawned a subagent..." message until the subagent finishes (and
+   * both replies merge into one message).
+   *
+   * Once the parent has emitted post-launch text and gone quiet while a child
+   * replay is still running, close Turn 1 cleanly and keep `s.activeTurn`
+   * buffering in the background. When the child finishes, OpenCode's
+   * `<background-result>` wake-up re-attaches `doStream` to deliver Turn 2.
+   */
+  private detachTurnForBackgroundSubagent(s: BridgeSession, turn: ActiveTurn): void {
+    this.clearBackgroundDetachTimer(turn)
+    if (
+      this.disposed ||
+      s.activeTurn !== turn ||
+      !turn.controller ||
+      turn.promptSettled ||
+      turn.abortedOnApiError ||
+      turn.finalized ||
+      turn.detachedForBackgroundSubagent ||
+      turn.activeNativeTools.size > 0 ||
+      turn.pendingMcpCalls.size > 0 ||
+      turn.dispatchedCallIds.size > 0 ||
+      turn.openReasoningId !== undefined ||
+      !turn.sawTextAfterSubagentLaunch ||
+      !this.hasRunningNativeSubagentReplay(turn)
+    ) {
+      return
+    }
+
+    this.closeOpenBlocks(turn)
+    for (const call of [...(turn.nativeSubagentCalls?.values() ?? [])]) {
+      for (const task of call.tasks) {
+        if (task.completed || !task.emitted) continue
+        this.finishNativeSubagentTask(turn, task, {
+          state: "running",
+          stopReplay: false,
+          note: "Running in the background. Its live transcript is in the linked child session.",
+        })
+      }
+    }
+
+    this.emitPart(turn, {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "end_turn" },
+      usage: buildUsage(undefined, s.lastContextUsed),
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+    })
+
+    const ctrl = this.detachController(turn)
+    try {
+      ctrl?.close()
+    } catch {}
+    turn.detachedForBackgroundSubagent = true
+    turn.sawTextAfterSubagentLaunch = false
+    this.notifyChanged(s.sessionID)
+  }
+
+  private markNativeSubagentReplaysParentDone(turn: ActiveTurn): void {
+    const now = Date.now()
+    for (const call of turn.nativeSubagentCalls?.values() ?? []) {
+      for (const task of call.tasks) {
+        if (task.replay) {
+          task.replay.parentTurnDone = true
+          task.replay.parentTurnDoneAt ??= now
+        }
+      }
+    }
+    for (const replay of turn.detachedSubagentReplays ?? []) {
+      replay.parentTurnDone = true
+      replay.parentTurnDoneAt ??= now
+    }
+  }
+
   private finishNativeSubagentTask(
     turn: ActiveTurn,
     task: NativeSubagentTask,
-    opts: { finalText?: string; error?: string; note?: string; stopReplay?: boolean } = {},
+    opts: {
+      finalText?: string
+      error?: string
+      note?: string
+      state?: "running" | "completed" | "error"
+      stopReplay?: boolean
+    } = {},
   ): void {
     if (task.completed) return
     task.completed = true
     if (task.replay && opts.stopReplay !== false) {
       task.replay.finished = true
       this.subagentReplays.delete(task.replay.childSessionID)
+    } else if (task.replay && opts.stopReplay === false) {
+      ;(turn.detachedSubagentReplays ??= new Set()).add(task.replay)
     }
     for (const [key, call] of turn.nativeSubagentCalls ?? []) {
       if (call.tasks.every((item) => item.completed)) {
@@ -2639,6 +2810,7 @@ export class SessionBridgeManager {
     const childSessionID = task.childSessionID
     if (!childSessionID) return
 
+    this.closeOpenBlocks(turn)
     const text = opts.finalText?.trim()
     const note = opts.note?.trim()
     const body = text
@@ -2648,7 +2820,7 @@ export class SessionBridgeManager {
         : note
           ? note
           : "The Antigravity subagent finished without a text transcript."
-    const state = opts.error ? "error" : "completed"
+    const state = opts.state ?? (opts.error ? "error" : "completed")
     const output = `<task id="${childSessionID}" state="${state}">\n<task_result>\n${body}\n</task_result>\n</task>`
     const metadata: Record<string, unknown> = {
       sessionID: childSessionID,
@@ -2680,8 +2852,14 @@ export class SessionBridgeManager {
 
   private finishAllNativeSubagents(turn: ActiveTurn, reason: string): void {
     turn.finalized = true
+    this.clearBackgroundDetachTimer(turn)
     const calls = [...(turn.nativeSubagentCalls?.values() ?? [])]
     turn.nativeSubagentCalls?.clear()
+    for (const replay of turn.detachedSubagentReplays ?? []) {
+      replay.parentTurnDone = true
+      replay.parentTurnDoneAt ??= Date.now()
+    }
+    turn.detachedSubagentReplays?.clear()
     for (const call of calls) {
       for (const task of call.tasks) {
         if (task.completed) continue
@@ -2745,6 +2923,7 @@ export class SessionBridgeManager {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
     }
+    this.clearBackgroundDetachTimer(turn)
     for (const call of turn.pendingMcpCalls.values()) {
       if (!call.resolved) {
         call.resolved = true
@@ -3164,6 +3343,31 @@ export class SessionBridgeManager {
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         const existingTurn = s.activeTurn
+        if (
+          existingTurn &&
+          existingTurn.detachedForBackgroundSubagent &&
+          bridge.isNativeSubagentNotice(options.prompt)
+        ) {
+          existingTurn.detachedForBackgroundSubagent = false
+          bridge.notifyChanged(sessionID)
+          const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
+            while (existingTurn.bufferedParts.length > 0) {
+              controller.enqueue(existingTurn.bufferedParts.shift()!)
+            }
+            if (existingTurn.promptSettled) {
+              if (existingTurn.promptError) {
+                bridge.finishControllerWithError(existingTurn, existingTurn.promptError)
+                if (s.activeTurn === existingTurn) s.activeTurn = undefined
+                bridge.notifyChanged(sessionID)
+              } else {
+                bridge.finalizeTurnStop(s, existingTurn)
+              }
+            } else if (!existingTurn.flushTimer && existingTurn.pendingMcpCalls.size > 0) {
+              bridge.scheduleFlushToolCalls(s, existingTurn)
+            }
+          })
+          return { stream }
+        }
         if (existingTurn && existingTurn.dispatchedCallIds.size > 0) {
           const matchedResults = extractToolResultsFromPrompt(
             options.prompt,
@@ -3488,9 +3692,14 @@ export class SessionBridgeManager {
                 clearTimeout(turn.flushTimer)
                 turn.flushTimer = undefined
               }
+              bridge.clearBackgroundDetachTimer(turn)
               // Wait if any OpenCode tool call is still mid-roundtrip (shouldn't happen before HTTP reply, unless aborted)
               if (turn.dispatchedCallIds.size === 0 && turn.controller) {
                 bridge.finalizeTurnStop(s, turn)
+              } else if (turn.detachedForBackgroundSubagent && !turn.controller) {
+                // Keep s.activeTurn alive so OpenCode's <background-result>
+                // wake-up can re-attach, drain buffered parts, and deliver Turn 2.
+                bridge.markNativeSubagentReplaysParentDone(turn)
               }
             })
             .catch((err) => {
@@ -3498,6 +3707,7 @@ export class SessionBridgeManager {
               turn.promptSettled = true
               const error = err instanceof Error ? err : new Error(String(err))
               turn.promptError = error
+              bridge.clearBackgroundDetachTimer(turn)
 
               if (API_ERROR_ABORT_PATTERN.test(error.message)) {
                 turn.abortedOnApiError = true
@@ -3568,8 +3778,12 @@ export class SessionBridgeManager {
               turn.dispatchedCallIds.clear()
 
               s.lastError = error.message
-              bridge.finishControllerWithError(turn, error)
-              if (s.activeTurn === turn) s.activeTurn = undefined
+              if (turn.detachedForBackgroundSubagent && !turn.controller) {
+                bridge.markNativeSubagentReplaysParentDone(turn)
+              } else {
+                bridge.finishControllerWithError(turn, error)
+                if (s.activeTurn === turn) s.activeTurn = undefined
+              }
               bridge.notifyChanged(sessionID)
             })
         })

@@ -241,4 +241,278 @@ describe("native Antigravity subagents as OpenCode subagents", () => {
       await bridge.disposeAll()
     }
   })
+
+  test("delivers the initial message immediately and streams the follow-up in a second turn on background-result", async () => {
+    const harness = makeCtx()
+    let emitUpdate: ((sessionId: string, update: AcpSessionUpdate) => void) | undefined
+    let resolvePrompt!: (result: { stopReason: string }) => void
+    let promptCalls = 0
+    const bridge = new SessionBridgeManager(harness.ctx, "/tmp/acp-test-dir", undefined, {
+      backgroundSubagentDetachMs: 25,
+      createProc: ({ onUpdate }) => {
+        emitUpdate = onUpdate
+        return {
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "acp-bg-live" }),
+          setModel: async () => {},
+          setMode: async () => {},
+          notifyCancel: () => {},
+          dispose: async () => {},
+          prompt: async (sessionId: string) => {
+            promptCalls += 1
+            onUpdate?.(sessionId, {
+              sessionUpdate: "tool_call",
+              toolCallId: "call_bg_1",
+              name: "invoke_subagent",
+              kind: "other",
+              title: "Run invoke_subagent",
+              status: "in_progress",
+              rawInput: {
+                Role: "30s Shell Waiter",
+                Prompt: "Run sleep 30 and confirm.",
+              },
+            })
+            onUpdate?.(sessionId, {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "call_bg_1",
+              name: "invoke_subagent",
+              kind: "other",
+              status: "completed",
+            })
+            await new Promise((resolve) => setTimeout(resolve, 10))
+            onUpdate?.(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: "Spawned a background subagent. I'll let you know once it finishes.",
+              },
+            })
+            return new Promise<{ stopReason: string }>((resolve) => {
+              resolvePrompt = resolve
+            })
+          },
+        } as any
+      },
+    })
+    try {
+      const model = bridge.createLanguageModel("gemini-4-hydrogen")
+      const { stream: turn1Stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "spawn in background" }] }],
+        headers: { "x-opencode-session-id": "ses_parent" },
+      } as any)
+
+      // Turn 1 finishes promptly before proc.prompt settles.
+      const turn1Parts = await readParts(turn1Stream)
+      const turn1Text = turn1Parts
+        .filter((part) => part.type === "text-delta")
+        .map((part) => part.delta)
+        .join("")
+      expect(turn1Text).toBe("Spawned a background subagent. I'll let you know once it finishes.")
+      const turn1Result = turn1Parts.find((part) => part.type === "tool-result")
+      expect(turn1Result?.result?.output).toContain('state="running"')
+      expect(bridge.getState("ses_parent").busy).toBe(false)
+
+      // OpenCode wakes the parent when the child session finishes; Turn 2 re-attaches live.
+      const { stream: turn2Stream } = await model.doStream({
+        prompt: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: '<background-result kind="subagent" sessionID="ses_native_child" state="completed">\ndone\n</background-result>',
+              },
+            ],
+          },
+        ],
+        headers: { "x-opencode-session-id": "ses_parent" },
+      } as any)
+
+      emitUpdate?.("acp-bg-live", {
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: "The background subagent has completed its sleep 30 command.",
+        },
+      })
+      resolvePrompt({ stopReason: "end_turn" })
+
+      const turn2Parts = await readParts(turn2Stream)
+      const turn2Text = turn2Parts
+        .filter((part) => part.type === "text-delta")
+        .map((part) => part.delta)
+        .join("")
+      expect(turn2Text).toBe("The background subagent has completed its sleep 30 command.")
+      expect(promptCalls).toBe(1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("buffers follow-up text when agy settles before OpenCode delivers background-result", async () => {
+    const harness = makeCtx()
+    let emitUpdate: ((sessionId: string, update: AcpSessionUpdate) => void) | undefined
+    let resolvePrompt!: (result: { stopReason: string }) => void
+    let promptCalls = 0
+    const bridge = new SessionBridgeManager(harness.ctx, "/tmp/acp-test-dir", undefined, {
+      backgroundSubagentDetachMs: 25,
+      createProc: ({ onUpdate }) => {
+        emitUpdate = onUpdate
+        return {
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "acp-bg-buffered" }),
+          setModel: async () => {},
+          setMode: async () => {},
+          notifyCancel: () => {},
+          dispose: async () => {},
+          prompt: async (sessionId: string) => {
+            promptCalls += 1
+            onUpdate?.(sessionId, {
+              sessionUpdate: "tool_call",
+              toolCallId: "call_bg_2",
+              name: "invoke_subagent",
+              kind: "other",
+              title: "Run invoke_subagent",
+              status: "in_progress",
+              rawInput: { Role: "Waiter", Prompt: "wait" },
+            })
+            await new Promise((resolve) => setTimeout(resolve, 10))
+            onUpdate?.(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Started Waiter in the background." },
+            })
+            return new Promise<{ stopReason: string }>((resolve) => {
+              resolvePrompt = resolve
+            })
+          },
+        } as any
+      },
+    })
+    try {
+      const model = bridge.createLanguageModel("gemini-4-hydrogen")
+      const { stream: turn1Stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "spawn in background" }] }],
+        headers: { "x-opencode-session-id": "ses_parent" },
+      } as any)
+      const turn1Parts = await readParts(turn1Stream)
+      expect(
+        turn1Parts
+          .filter((part) => part.type === "text-delta")
+          .map((part) => part.delta)
+          .join(""),
+      ).toBe("Started Waiter in the background.")
+
+      // agy emits the follow-up and settles BEFORE OpenCode sends <background-result>.
+      emitUpdate?.("acp-bg-buffered", {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Waiter finished." },
+      })
+      resolvePrompt({ stopReason: "end_turn" })
+      await new Promise((resolve) => setTimeout(resolve, 10))
+
+      const { stream: turn2Stream } = await model.doStream({
+        prompt: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: '<background-result kind="subagent" sessionID="ses_native_child" state="completed">\ndone\n</background-result>',
+              },
+            ],
+          },
+        ],
+        headers: { "x-opencode-session-id": "ses_parent" },
+      } as any)
+      const turn2Parts = await readParts(turn2Stream)
+      expect(
+        turn2Parts
+          .filter((part) => part.type === "text-delta")
+          .map((part) => part.delta)
+          .join(""),
+      ).toBe("Waiter finished.")
+      expect(promptCalls).toBe(1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("supersedes a detached background-subagent turn when the user sends a new message", async () => {
+    const harness = makeCtx()
+    let cancelCalls = 0
+    let promptCalls = 0
+    let resolveFirst!: (result: { stopReason: string }) => void
+    const bridge = new SessionBridgeManager(harness.ctx, "/tmp/acp-test-dir", undefined, {
+      backgroundSubagentDetachMs: 25,
+      createProc: ({ onUpdate }) => ({
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-bg-supersede" }),
+        setModel: async () => {},
+        setMode: async () => {},
+        cancel: async () => {
+          cancelCalls += 1
+          resolveFirst?.({ stopReason: "cancelled" })
+        },
+        notifyCancel: () => {},
+        dispose: async () => {},
+        prompt: async (sessionId: string) => {
+          promptCalls += 1
+          if (promptCalls === 1) {
+            onUpdate?.(sessionId, {
+              sessionUpdate: "tool_call",
+              toolCallId: "call_bg_3",
+              name: "invoke_subagent",
+              kind: "other",
+              title: "Run invoke_subagent",
+              status: "in_progress",
+              rawInput: { Role: "Waiter", Prompt: "wait" },
+            })
+            await new Promise((resolve) => setTimeout(resolve, 10))
+            onUpdate?.(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Spawned Waiter." },
+            })
+            return new Promise<{ stopReason: string }>((resolve) => {
+              resolveFirst = resolve
+            })
+          }
+          onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "4" },
+          })
+          return { stopReason: "end_turn" }
+        },
+      } as any),
+    })
+    try {
+      const model = bridge.createLanguageModel("gemini-4-hydrogen")
+      const { stream: turn1Stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "spawn" }] }],
+        headers: { "x-opencode-session-id": "ses_parent" },
+      } as any)
+      await readParts(turn1Stream)
+
+      const { stream: userStream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "What is 2+2?" }] }],
+        headers: { "x-opencode-session-id": "ses_parent" },
+      } as any)
+      const userParts = await readParts(userStream)
+      expect(cancelCalls).toBe(1)
+      expect(promptCalls).toBe(2)
+      expect(
+        userParts
+          .filter((part) => part.type === "text-delta")
+          .map((part) => part.delta)
+          .join(""),
+      ).toBe("4")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
 })
