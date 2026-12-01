@@ -29,6 +29,7 @@ import {
   sanitizeForNonAcpModel,
   stripUnsafeInternalLines,
 } from "../src/history-sanitizer.js"
+import { buildModelEntries } from "../src/index.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import {
@@ -3197,5 +3198,46 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const { elicitationToQuestions } = await import("../src/question-bridge.js")
     const bridged = elicitationToQuestions(agyForm)!
     expect(bridged.respond([[], [], []])).toBeUndefined()
+  })
+})
+
+describe("OpenCode compaction disabled for Antigravity ACP", () => {
+  test("buildModelEntries sets limit.context to 0 to disable auto-compaction and hide context %", () => {
+    const entries = buildModelEntries(FALLBACK_MODELS, "gen-test")
+    expect(entries.length).toBeGreaterThan(0)
+    for (const entry of entries) {
+      expect(entry.limit.context).toBe(0)
+      expect(entry.limit.output).toBe(65536)
+    }
+  })
+
+  test("doStream short-circuits compaction requests without spawning agy acp", async () => {
+    let spawnCount = 0
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => {
+        spawnCount++
+        throw new Error("should not spawn agy acp for compaction")
+      },
+    })
+    const lm = bridge.createLanguageModel("gemini-3.1-pro-high")
+    const { stream } = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Summarize the conversation." }] }],
+      headers: {
+        "x-opencode-session-id": "ses-compact-disabled",
+        "x-opencode-request-kind": "compaction",
+      },
+    } as any)
+    const parts = await readAllParts(stream)
+    const text = parts
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("")
+    const finish = parts.find((p) => p.type === "finish")
+    expect(spawnCount).toBe(0)
+    expect(bridge.hasSession("ses-compact-disabled")).toBe(false)
+    expect(text).toContain("OpenCode compaction is disabled")
+    expect(finish?.finishReason).toEqual({ unified: "stop", raw: "compaction_disabled" })
+    expect(finish?.providerMetadata?.["antigravity-acp"]?.localStatus).toBe(true)
+    await bridge.disposeAll()
   })
 })

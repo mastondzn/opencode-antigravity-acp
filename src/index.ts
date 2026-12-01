@@ -9,7 +9,7 @@ import {
 import { AcpRpc } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 
-function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
+export function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
     id: m.id,
     modelID: m.id,
@@ -36,7 +36,10 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     status: "active",
     enabled: true,
     limit: {
-      context: 1048576,
+      // 0 marks the context window as unmanaged by OpenCode: disables
+      // automatic/background compaction and hides the inaccurate context %
+      // readout (`agy acp` manages its own context window internally).
+      context: 0,
       output: 65536,
     },
   }))

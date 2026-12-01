@@ -3327,7 +3327,16 @@ export class SessionBridgeManager {
         }
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
+        const requestKind = String(hdrs["x-opencode-request-kind"] ?? "primary")
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
+        if (requestKind === "compaction") {
+          return {
+            stream: bridge.createImmediateTextStream(
+              "OpenCode compaction is disabled for Antigravity ACP models because Antigravity manages its own context window.",
+              "compaction_disabled",
+            ),
+          }
+        }
         const nativeReplay = bridge.subagentReplays.get(sessionID)
         if (nativeReplay) {
           return {
