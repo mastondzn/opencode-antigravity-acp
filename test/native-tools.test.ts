@@ -111,4 +111,95 @@ describe("native tool normalization", () => {
       description: "Typecheck project",
     })
   })
+
+  test("normalizes write_file and write_to_file to native write with clean plain-text output", () => {
+    const call = normalizeNativeToolCall({
+      name: "write_file",
+      rawInput: {
+        Path: "/repo/docs/notes.md",
+        Content: "# Notes\n",
+        Overwrite: true,
+      },
+    })
+    expect(call).toEqual({
+      kind: "write",
+      toolName: "write",
+      filePath: "/repo/docs/notes.md",
+      input: {
+        filePath: "/repo/docs/notes.md",
+        content: "# Notes\n",
+      },
+    })
+
+    // Empty file content is preserved
+    const emptyWrite = normalizeNativeToolCall({
+      name: "write_to_file",
+      rawInput: { TargetFile: "/repo/empty.txt", CodeContent: "" },
+    })
+    expect(emptyWrite.toolName).toBe("write")
+    expect(emptyWrite.input).toEqual({ filePath: "/repo/empty.txt", content: "" })
+
+    // Leading Antigravity timestamp headers are stripped
+    expect(
+      formatNativeToolResult(
+        call,
+        "Created At: 2026-12-01T22:30:00+02:00\nCompleted At: 2026-12-01T22:30:01+02:00\nWrote /repo/docs/notes.md",
+        { status: "completed" },
+        false,
+      ),
+    ).toBe("Wrote /repo/docs/notes.md")
+  })
+
+  test("normalizes edit_file and unnamed kind=edit to native edit or write", () => {
+    const editCall = normalizeNativeToolCall({
+      name: "edit_file",
+      rawInput: {
+        Path: "/repo/src/index.ts",
+        Target: "const a = 1",
+        Replacement: "",
+      },
+    })
+    expect(editCall).toEqual({
+      kind: "edit",
+      toolName: "edit",
+      filePath: "/repo/src/index.ts",
+      input: {
+        filePath: "/repo/src/index.ts",
+        oldString: "const a = 1",
+        newString: "",
+      },
+    })
+    expect(
+      formatNativeToolResult(
+        editCall,
+        "Created At: 2026-12-01T22:30:00+02:00\nCompleted At: 2026-12-01T22:30:01+02:00\nMade 1 replacement in /repo/src/index.ts starting at line 1 (+0/-1 lines).",
+        { status: "completed" },
+        false,
+      ),
+    ).toBe("Made 1 replacement in /repo/src/index.ts starting at line 1 (+0/-1 lines).")
+
+    // Unnamed kind="edit" with Content only classifies as write
+    const unnamedWrite = normalizeNativeToolCall({
+      kind: "edit",
+      rawInput: { Path: "/repo/new.ts", Content: "export {}\n" },
+    })
+    expect(unnamedWrite.toolName).toBe("write")
+    expect(unnamedWrite.input).toEqual({ filePath: "/repo/new.ts", content: "export {}\n" })
+
+    // Delayed locations/rawInput merge cleanly for write and edit
+    const mergedEdit = mergeNativeToolCall(
+      normalizeNativeToolCall({ name: "edit_file", rawInput: {} }),
+      {
+        rawInput: { Target: "old", Replacement: "new", AllowMultiple: true },
+        locations: [{ path: "/repo/a.ts" }],
+      },
+    )
+    expect(mergedEdit.toolName).toBe("edit")
+    expect(mergedEdit.input).toEqual({
+      filePath: "/repo/a.ts",
+      oldString: "old",
+      newString: "new",
+      replaceAll: true,
+    })
+  })
 })

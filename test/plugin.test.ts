@@ -332,6 +332,49 @@ describe("SessionBridgeManager native ACP tool results", () => {
       isError: false,
     })
   })
+
+  test("renders write_file and edit_file as native OpenCode write and edit tools", async () => {
+    const parts = await streamToolUpdates([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "w1",
+        name: "write_file",
+        status: "in_progress",
+        rawInput: { Path: "/tmp/acp-test-dir/hello.txt", Content: "hello\n", Overwrite: true },
+      },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "e1",
+        name: "edit_file",
+        status: "in_progress",
+        rawInput: { Path: "/tmp/acp-test-dir/hello.txt", Target: "hello", Replacement: "hi" },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "w1",
+        status: "completed",
+        rawOutput: "Created At: 2026-12-01T22:30:00+02:00\nCompleted At: 2026-12-01T22:30:01+02:00\nWrote file.",
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "e1",
+        status: "completed",
+        rawOutput: "Created At: 2026-12-01T22:30:02+02:00\nCompleted At: 2026-12-01T22:30:03+02:00\nMade 1 replacement.",
+      },
+    ])
+
+    const calls = parts.filter((p) => p.type === "tool-call")
+    expect(calls.map((p) => [p.toolCallId, p.toolName, JSON.parse(p.input)])).toEqual([
+      ["w1", "write", { filePath: "/tmp/acp-test-dir/hello.txt", content: "hello\n" }],
+      ["e1", "edit", { filePath: "/tmp/acp-test-dir/hello.txt", oldString: "hello", newString: "hi" }],
+    ])
+
+    const results = parts.filter((p) => p.type === "tool-result")
+    expect(results.map((p) => [p.toolCallId, p.toolName, p.result, p.isError])).toEqual([
+      ["w1", "write", "Wrote file.", false],
+      ["e1", "edit", "Made 1 replacement.", false],
+    ])
+  })
 })
 
 describe("SessionBridgeManager lifecycle & cached discovery", () => {

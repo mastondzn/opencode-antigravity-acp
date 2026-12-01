@@ -1,6 +1,6 @@
 import type { AcpSessionUpdate } from "./acp-client.js"
 
-export type NativeToolKind = "read" | "bash" | "other"
+export type NativeToolKind = "read" | "write" | "edit" | "bash" | "other"
 
 export interface NormalizedNativeToolCall {
   readonly kind: NativeToolKind
@@ -12,6 +12,8 @@ export interface NormalizedNativeToolCall {
 }
 
 const READ_TOOL_NAMES = new Set(["read_file", "view_file", "read"])
+const WRITE_TOOL_NAMES = new Set(["write_file", "write_to_file", "write"])
+const EDIT_TOOL_NAMES = new Set(["edit_file", "replace_file_content", "edit"])
 const SHELL_TOOL_NAMES = new Set(["run_command", "bash", "shell"])
 const GENERIC_SHELL_TITLES = new Set(["run_command", "bash", "shell", "execute", "tool"])
 
@@ -21,12 +23,26 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
+function firstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string") return value
+  }
+  return undefined
+}
+
 function firstNonEmptyString(...values: unknown[]): string | undefined {
   for (const value of values) {
     if (typeof value === "string") {
       const trimmed = value.trim()
       if (trimmed.length > 0) return trimmed
     }
+  }
+  return undefined
+}
+
+function firstBoolean(...values: unknown[]): boolean | undefined {
+  for (const value of values) {
+    if (typeof value === "boolean") return value
   }
   return undefined
 }
@@ -57,6 +73,12 @@ function firstLocation(locations: unknown): { path?: string; line?: number } | u
 function sanitizeFallbackName(name: string): string {
   const cleaned = name.trim().replace(/[^a-zA-Z0-9_-]/g, "_")
   return `acp_${cleaned || "tool"}`
+}
+
+function stripTimestampHeader(text: string): string {
+  const normalized = text.replace(/\r\n/g, "\n")
+  const stripped = normalized.replace(/^(?:Created At:[^\n]*\n)?(?:Completed At:[^\n]*\n)/, "")
+  return stripped === normalized ? text : stripped.replace(/^\n+|\n+$/g, "")
 }
 
 function cleanBashOutput(text: string, exitCode?: number): string {
@@ -135,11 +157,33 @@ export function resolveShellToolName(tools?: Record<string, unknown>): "bash" | 
   return "bash"
 }
 
-function classifyNativeTool(name?: string, kind?: string): NativeToolKind {
+function classifyNativeTool(name?: string, kind?: string, rawInput?: unknown): NativeToolKind {
   const lowerName = (name ?? "").trim().toLowerCase()
   const lowerKind = (kind ?? "").trim().toLowerCase()
   if (READ_TOOL_NAMES.has(lowerName) || (!lowerName && lowerKind === "read")) {
     return "read"
+  }
+  if (WRITE_TOOL_NAMES.has(lowerName)) {
+    return "write"
+  }
+  if (EDIT_TOOL_NAMES.has(lowerName)) {
+    return "edit"
+  }
+  if (!lowerName && lowerKind === "edit") {
+    const rec = asRecord(rawInput)
+    const hasEditFields =
+      rec &&
+      ("Target" in rec ||
+        "TargetContent" in rec ||
+        "oldString" in rec ||
+        "old_string" in rec ||
+        "Replacement" in rec ||
+        "ReplacementContent" in rec ||
+        "newString" in rec ||
+        "new_string" in rec)
+    const hasWriteContent = rec && ("Content" in rec || "CodeContent" in rec || "content" in rec)
+    if (hasWriteContent && !hasEditFields) return "write"
+    return "edit"
   }
   if (
     SHELL_TOOL_NAMES.has(lowerName) ||
@@ -151,21 +195,28 @@ function classifyNativeTool(name?: string, kind?: string): NativeToolKind {
   return "other"
 }
 
-function normalizeReadInput(rawInput: unknown, locations: unknown): {
-  input: Record<string, unknown>
-  filePath?: string
-} {
+function extractFilePath(rawInput: unknown, locations: unknown): string | undefined {
   const rec = asRecord(rawInput)
   const loc = firstLocation(locations)
-  const filePath = firstNonEmptyString(
+  return firstNonEmptyString(
     rec?.Path,
     rec?.AbsolutePath,
+    rec?.TargetFile,
     rec?.filePath,
     rec?.file_path,
     rec?.filepath,
     rec?.path,
     loc?.path,
   )
+}
+
+function normalizeReadInput(rawInput: unknown, locations: unknown): {
+  input: Record<string, unknown>
+  filePath?: string
+} {
+  const rec = asRecord(rawInput)
+  const loc = firstLocation(locations)
+  const filePath = extractFilePath(rawInput, locations)
   const startLine = firstPositiveInt(rec?.StartLine, rec?.startLine, rec?.start_line)
   const endLine = firstPositiveInt(rec?.EndLine, rec?.endLine, rec?.end_line)
   const offset = firstPositiveInt(rec?.offset, startLine, loc?.line)
@@ -182,6 +233,44 @@ function normalizeReadInput(rawInput: unknown, locations: unknown): {
   if (filePath) input.filePath = filePath
   if (offset !== undefined) input.offset = offset
   if (limit !== undefined) input.limit = limit
+  return { input, filePath }
+}
+
+function normalizeWriteInput(rawInput: unknown, locations: unknown): {
+  input: Record<string, unknown>
+  filePath?: string
+} {
+  const rec = asRecord(rawInput)
+  const filePath = extractFilePath(rawInput, locations)
+  const content = firstString(rec?.Content, rec?.CodeContent, rec?.content)
+
+  const input: Record<string, unknown> = {}
+  if (filePath) input.filePath = filePath
+  if (content !== undefined) input.content = content
+  return { input, filePath }
+}
+
+function normalizeEditInput(rawInput: unknown, locations: unknown): {
+  input: Record<string, unknown>
+  filePath?: string
+} {
+  const rec = asRecord(rawInput)
+  const filePath = extractFilePath(rawInput, locations)
+  const oldString = firstString(rec?.Target, rec?.TargetContent, rec?.oldString, rec?.old_string, rec?.oldText)
+  const newString = firstString(
+    rec?.Replacement,
+    rec?.ReplacementContent,
+    rec?.newString,
+    rec?.new_string,
+    rec?.newText,
+  )
+  const replaceAll = firstBoolean(rec?.replaceAll, rec?.replace_all, rec?.AllowMultiple)
+
+  const input: Record<string, unknown> = {}
+  if (filePath) input.filePath = filePath
+  if (oldString !== undefined) input.oldString = oldString
+  if (newString !== undefined) input.newString = newString
+  if (replaceAll !== undefined) input.replaceAll = replaceAll
   return { input, filePath }
 }
 
@@ -208,8 +297,8 @@ function normalizeBashInput(rawInput: unknown, title: string | undefined): {
 
 /**
  * Maps an Antigravity ACP native tool call into OpenCode's native tool name
- * and input shape so `read_file` and `run_command` render identically to
- * OpenCode's built-in `read` and `bash` tools.
+ * and input shape so `read_file`, `write_file`, `edit_file`, and `run_command`
+ * render identically to OpenCode's built-in `read`, `write`, `edit`, and `bash` tools.
  */
 export function normalizeNativeToolCall(params: {
   readonly name?: string
@@ -219,12 +308,30 @@ export function normalizeNativeToolCall(params: {
   readonly locations?: unknown
   readonly shellToolName?: "bash" | "shell"
 }): NormalizedNativeToolCall {
-  const classified = classifyNativeTool(params.name, params.kind)
+  const classified = classifyNativeTool(params.name, params.kind, params.rawInput)
   if (classified === "read") {
     const { input, filePath } = normalizeReadInput(params.rawInput, params.locations)
     return {
       kind: "read",
       toolName: "read",
+      input,
+      filePath,
+    }
+  }
+  if (classified === "write") {
+    const { input, filePath } = normalizeWriteInput(params.rawInput, params.locations)
+    return {
+      kind: "write",
+      toolName: "write",
+      input,
+      filePath,
+    }
+  }
+  if (classified === "edit") {
+    const { input, filePath } = normalizeEditInput(params.rawInput, params.locations)
+    return {
+      kind: "edit",
+      toolName: "edit",
       input,
       filePath,
     }
@@ -251,7 +358,8 @@ export function normalizeNativeToolCall(params: {
 
 /**
  * Merges newly arrived fields from a `tool_call_update` into a previously
- * normalized `read` or `bash` call, without changing its announced `toolName`.
+ * normalized `read`, `write`, `edit`, or `bash` call, without changing its
+ * announced `toolName`.
  */
 export function mergeNativeToolCall(
   prev: NormalizedNativeToolCall,
@@ -263,25 +371,33 @@ export function mergeNativeToolCall(
 ): NormalizedNativeToolCall {
   if (prev.kind === "read") {
     const next = normalizeReadInput(update.rawInput, update.locations)
-    const mergedInput: Record<string, unknown> = {
-      ...prev.input,
-      ...next.input,
-    }
     return {
       ...prev,
-      input: mergedInput,
+      input: { ...prev.input, ...next.input },
+      filePath: next.filePath ?? prev.filePath,
+    }
+  }
+  if (prev.kind === "write") {
+    const next = normalizeWriteInput(update.rawInput, update.locations)
+    return {
+      ...prev,
+      input: { ...prev.input, ...next.input },
+      filePath: next.filePath ?? prev.filePath,
+    }
+  }
+  if (prev.kind === "edit") {
+    const next = normalizeEditInput(update.rawInput, update.locations)
+    return {
+      ...prev,
+      input: { ...prev.input, ...next.input },
       filePath: next.filePath ?? prev.filePath,
     }
   }
   if (prev.kind === "bash") {
     const next = normalizeBashInput(update.rawInput, update.title)
-    const mergedInput: Record<string, unknown> = {
-      ...prev.input,
-      ...next.input,
-    }
     return {
       ...prev,
-      input: mergedInput,
+      input: { ...prev.input, ...next.input },
       command: next.command ?? prev.command,
       description: next.description ?? prev.description,
     }
@@ -290,7 +406,7 @@ export function mergeNativeToolCall(
 }
 
 /**
- * Formats a completed `read` or `bash` tool result as a plain string.
+ * Formats a completed `read`, `write`, `edit`, or `bash` tool result as a plain string.
  *
  * In OpenCode 2.x, provider-executed `tool-result` payloads are stored
  * verbatim via `ToolOutput.fromResultValue` rather than unpacked from a
@@ -298,7 +414,8 @@ export function mergeNativeToolCall(
  * OpenChamber to render a JSON inspector instead of plain terminal output.
  *
  * For `bash`, Antigravity's `Created At / Completed At / Command exited /
- * Command output:` wrapper is also stripped so only the command output shows.
+ * Command output:` wrapper is stripped; for `write` and `edit`, leading
+ * `Created At / Completed At` timestamp headers are stripped.
  */
 export function formatNativeToolResult(
   call: NormalizedNativeToolCall,
@@ -312,11 +429,18 @@ export function formatNativeToolResult(
     if (call.kind === "bash" && outputText !== undefined) {
       return cleanBashOutput(outputText, extractExitCode(rawOutput, outputText))
     }
+    if ((call.kind === "write" || call.kind === "edit") && outputText !== undefined) {
+      return stripTimestampHeader(outputText)
+    }
     return outputText ?? { status: update.status ?? "failed" }
   }
 
   if (call.kind === "read") {
     return outputText ?? ""
+  }
+
+  if (call.kind === "write" || call.kind === "edit") {
+    return outputText !== undefined ? stripTimestampHeader(outputText) : ""
   }
 
   if (call.kind === "bash") {
