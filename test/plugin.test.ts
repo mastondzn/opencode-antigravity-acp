@@ -183,22 +183,143 @@ describe("SessionBridgeManager native ACP tool results", () => {
 
   test("keeps the announced tool name on terminal updates with an omitted or changed name", async () => {
     const parts = await streamToolUpdates([
-      { sessionUpdate: "tool_call", toolCallId: "read", name: "read_file", status: "pending" },
-      { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "in_progress" },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "read",
+        name: "read_file",
+        status: "pending",
+        rawInput: { Path: "/tmp/acp-test-dir/src/index.ts", StartLine: 10, EndLine: 25 },
+      },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "run",
+        name: "run_command",
+        status: "in_progress",
+        rawInput: { CommandLine: "bun test", toolSummary: "Unit test execution" },
+      },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "other",
+        name: "manage_task",
+        status: "in_progress",
+        rawInput: { Action: "list" },
+      },
       { sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed", rawOutput: "file text" },
       { sessionUpdate: "tool_call_update", toolCallId: "run", name: "execute", status: "failed", rawOutput: "command failed" },
+      { sessionUpdate: "tool_call_update", toolCallId: "other", name: "renamed", status: "completed", rawOutput: "ok" },
     ])
 
     const calls = parts.filter((p) => p.type === "tool-call")
-    expect(calls.map((p) => [p.toolCallId, p.toolName])).toEqual([
-      ["read", "acp_read_file"],
-      ["run", "acp_run_command"],
+    expect(calls.map((p) => [p.toolCallId, p.toolName, JSON.parse(p.input)])).toEqual([
+      ["read", "read", { filePath: "/tmp/acp-test-dir/src/index.ts", offset: 10, limit: 16 }],
+      ["run", "bash", { command: "bun test", description: "Unit test execution" }],
+      ["other", "acp_manage_task", { Action: "list" }],
     ])
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results.map((p) => [p.toolCallId, p.toolName, p.result, p.isError])).toEqual([
-      ["read", "acp_read_file", "file text", false],
-      ["run", "acp_run_command", "command failed", true],
+      [
+        "read",
+        "read",
+        {
+          title: "src/index.ts",
+          output: "file text",
+          metadata: { preview: "file text", truncated: false, loaded: [] },
+        },
+        false,
+      ],
+      ["run", "bash", "command failed", true],
+      ["other", "acp_manage_task", "ok", false],
     ])
+  })
+
+  test("renders completed run_command with native bash input, title, output, and metadata", async () => {
+    const parts = await streamToolUpdates([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "run",
+        name: "run_command",
+        status: "in_progress",
+        rawInput: {
+          CommandLine: "git status",
+          toolSummary: "Git status check",
+          WaitMsBeforeAsync: 5000,
+          Cwd: "/tmp/acp-test-dir",
+        },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "run",
+        status: "completed",
+        rawOutput: "Command exited with code 0.\n\nCommand output:\non branch feat-read-file",
+      },
+    ])
+
+    const call = parts.find((p) => p.type === "tool-call")
+    expect(call).toMatchObject({
+      toolCallId: "run",
+      toolName: "bash",
+      providerExecuted: true,
+    })
+    expect(JSON.parse(call.input)).toEqual({
+      command: "git status",
+      description: "Git status check",
+      workdir: "/tmp/acp-test-dir",
+    })
+
+    const result = parts.find((p) => p.type === "tool-result")
+    expect(result).toMatchObject({
+      toolCallId: "run",
+      toolName: "bash",
+      isError: false,
+      result: {
+        title: "git status",
+        output: "Command exited with code 0.\n\nCommand output:\non branch feat-read-file",
+        metadata: {
+          output: "Command exited with code 0.\n\nCommand output:\non branch feat-read-file",
+          command: "git status",
+          description: "Git status check",
+          exit: 0,
+        },
+      },
+    })
+  })
+
+  test("merges delayed rawInput or locations arriving on tool_call_update for read and bash", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "read", kind: "read", status: "pending" },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "read",
+        status: "in_progress",
+        locations: [{ path: "/tmp/acp-test-dir/README.md", line: 5 }],
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "read",
+        status: "completed",
+        rawOutput: "5: # Title",
+      },
+    ])
+
+    const calls = parts.filter((p) => p.type === "tool-call")
+    expect(calls).toHaveLength(2)
+    expect(JSON.parse(calls[0].input)).toEqual({})
+    expect(JSON.parse(calls[1].input)).toEqual({
+      filePath: "/tmp/acp-test-dir/README.md",
+      offset: 5,
+    })
+
+    const result = parts.find((p) => p.type === "tool-result")
+    expect(result).toMatchObject({
+      toolCallId: "read",
+      toolName: "read",
+      isError: false,
+      result: {
+        title: "README.md",
+        output: "5: # Title",
+        metadata: { preview: "5: # Title", truncated: false, loaded: [] },
+      },
+    })
   })
 
   test("marks an unfinished tool as unknown with its original name when the turn ends", async () => {
@@ -211,7 +332,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
     expect(results).toHaveLength(1)
     expect(results[0]).toMatchObject({
       toolCallId: "run",
-      toolName: "acp_run_command",
+      toolName: "bash",
       result: { status: "unknown" },
       isError: true,
     })
@@ -227,8 +348,12 @@ describe("SessionBridgeManager native ACP tool results", () => {
     expect(results).toHaveLength(1)
     expect(results[0]).toMatchObject({
       toolCallId: "read",
-      toolName: "acp_read",
-      result: "file text",
+      toolName: "read",
+      result: {
+        title: "read",
+        output: "file text",
+        metadata: { preview: "file text", truncated: false, loaded: [] },
+      },
       isError: false,
     })
   })
@@ -303,7 +428,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
     expect(midTurnParts.some((p) => p.type === "error")).toBe(false)
     expect(midTurnParts.find((p) => p.type === "tool-result")).toMatchObject({
       toolCallId: "native-1",
-      toolName: "acp_run_command",
+      toolName: "bash",
       result: { status: "unknown" },
       isError: true,
     })
@@ -3126,7 +3251,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
       ["ask", false],
       ["run", false],
     ])
-    expect(results[1].result).toBe("done")
+    expect(results[1].result).toMatchObject({ output: "done", metadata: { output: "done" } })
     // The question is dispatched only after the other tool finished.
     const questionIndex = parts.findIndex((p) => p.type === "tool-call" && p.toolName === "question")
     expect(questionIndex).toBeGreaterThan(parts.indexOf(results[1]))
