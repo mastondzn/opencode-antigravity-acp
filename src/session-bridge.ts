@@ -34,6 +34,13 @@ import {
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import {
+  isNativeSubagentUpdate,
+  readNativeSubagentTranscript,
+  resolveNativeSubagent,
+  type NativeSubagentLaunch,
+  type NativeTranscriptEntry,
+} from "./native-subagents.js"
+import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
   type OpenCodeQuestion,
@@ -135,11 +142,51 @@ interface ActiveTurn {
   readonly relayedUpdateIds: Set<string>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
+  /**
+   * Native Antigravity subagent launches (`invoke_subagent` / `swarm add`).
+   * Each launch gets a real OpenCode child session and a provider-executed
+   * `subagent` part, so it looks and opens like a regular subagent.
+   */
+  nativeSubagentCalls?: Map<string, NativeSubagentCall>
+  finalized?: boolean
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
   abortedOnApiError?: boolean
   promptResult?: AcpPromptResult
   promptError?: Error
+}
+
+interface NativeSubagentTask {
+  readonly role: string
+  readonly prompt: string
+  /** Stable OpenCode tool-call id for the provider-executed `subagent` part. */
+  readonly toolCallId: string
+  childSessionID?: string
+  replay?: NativeSubagentReplay
+  emitted: boolean
+  completed: boolean
+  startedAt: number
+  rawOutput?: unknown
+}
+
+interface NativeSubagentCall {
+  readonly tasks: NativeSubagentTask[]
+}
+
+interface NativeSubagentReplay {
+  readonly childSessionID: string
+  readonly parentSessionID: string
+  readonly parentAcpSessionID: string
+  readonly role: string
+  readonly prompt: string
+  readonly startedAt: number
+  readonly emittedEntryIds: Set<string>
+  conversationId?: string
+  finished: boolean
+  parentTurnDone: boolean
+  parentTurnDoneAt?: number
+  task?: NativeSubagentTask
+  turn?: ActiveTurn
 }
 
 interface BridgeSession {
@@ -479,6 +526,12 @@ export class SessionBridgeManager {
    * unbounded idle `agy acp` children.
    */
   private warmedIdleSessions: string[] = []
+  /** Child OpenCode sessions that replay a native Antigravity subagent transcript. */
+  private subagentReplays = new Map<string, NativeSubagentReplay>()
+  /** Native child sessions whose background-result notices the parent should not answer twice. */
+  private nativeSubagentChildren = new Set<string>()
+  /** Native child conversations already assigned to a task, so siblings never double-claim. */
+  private claimedSubagentConversations = new Set<string>()
 
   constructor(
     ctx: Plugin.Context,
@@ -626,6 +679,40 @@ export class SessionBridgeManager {
 
   hasSession(sessionID: string): boolean {
     return this.sessions.has(sessionID)
+  }
+
+  /**
+   * OpenCode wakes a parent with a synthetic `<background-result>` whenever a
+   * child session finishes. For a native Antigravity child agy already
+   * delivered that result inside the running prompt, so answering the notice
+   * would repeat the child's output. The transcript is linked on the child,
+   * and this keeps the extra turn from costing an ACP call.
+   */
+  private isNativeSubagentNotice(prompt: unknown): boolean {
+    if (!Array.isArray(prompt) || prompt.length === 0) return false
+    let lastUserText = ""
+    for (const message of prompt) {
+      if (!message || typeof message !== "object") continue
+      const entry = message as { role?: unknown; content?: unknown }
+      if (entry.role !== "user") continue
+      if (typeof entry.content === "string") {
+        lastUserText = entry.content
+        continue
+      }
+      if (!Array.isArray(entry.content)) continue
+      lastUserText = entry.content
+        .flatMap((part) => {
+          if (!part || typeof part !== "object") return []
+          const block = part as { type?: unknown; text?: unknown }
+          return block.type === "text" && typeof block.text === "string" ? [block.text] : []
+        })
+        .join("\n")
+    }
+    if (!lastUserText.includes("<background-result")) return false
+    const tag = /<background-result\b[^>]*>/.exec(lastUserText)?.[0]
+    if (!tag || !/\bkind="subagent"/.test(tag)) return false
+    const childID = /\bsessionID="([^"]+)"/.exec(tag)?.[1]
+    return childID !== undefined && this.nativeSubagentChildren.has(childID)
   }
 
   /**
@@ -1170,6 +1257,7 @@ export class SessionBridgeManager {
     }
     turn.pendingMcpCalls.clear()
     turn.dispatchedCallIds.clear()
+    this.finishAllNativeSubagents(turn, "interrupted")
 
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
       try {
@@ -1212,6 +1300,7 @@ export class SessionBridgeManager {
     }
     turn.pendingMcpCalls.clear()
     turn.dispatchedCallIds.clear()
+    this.finishAllNativeSubagents(turn, "turn-ended")
 
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
@@ -1313,6 +1402,10 @@ export class SessionBridgeManager {
       }),
     )
     this.activeProcs.clear()
+    for (const replay of this.subagentReplays.values()) replay.finished = true
+    this.subagentReplays.clear()
+    this.nativeSubagentChildren.clear()
+    this.claimedSubagentConversations.clear()
     this.sessions.clear()
     this.warmedIdleSessions.length = 0
     try {
@@ -1695,6 +1788,7 @@ export class SessionBridgeManager {
         clearTimeout(turn.flushTimer)
         turn.flushTimer = undefined
       }
+      this.finishAllNativeSubagents(turn, "process-exited")
       this.finishControllerWithError(
         turn,
         new Error(s.lastError),
@@ -2243,7 +2337,22 @@ export class SessionBridgeManager {
 
     if (kind === "tool_call" || kind === "tool_call_update") {
       const callId = String(update.toolCallId ?? "")
-      if (!callId || turn.relayedUpdateIds.has(callId)) return
+      if (!callId) return
+
+      const nativeCall = turn.nativeSubagentCalls?.get(callId)
+      if (nativeCall) {
+        if (update.rawOutput !== undefined) {
+          for (const task of nativeCall.tasks) task.rawOutput = update.rawOutput
+        }
+        return
+      }
+      if (turn.relayedUpdateIds.has(callId)) return
+
+      const launches = isNativeSubagentUpdate(update as unknown as Record<string, unknown>)
+      if (launches) {
+        this.startNativeSubagentCall(s, turn, callId, launches)
+        return
+      }
 
       const status = String(update.status ?? "")
       // OpenCode requires the result to use the name emitted on the call.
@@ -2309,6 +2418,295 @@ export class SessionBridgeManager {
     }
   }
 
+  private startNativeSubagentCall(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    acpToolCallId: string,
+    launches: readonly NativeSubagentLaunch[],
+  ): void {
+    this.closeOpenBlocks(turn)
+    turn.relayedUpdateIds.add(acpToolCallId)
+    const tasks = launches.map((launch, index) => ({
+      role: launch.role || "Antigravity subagent",
+      prompt: launch.prompt,
+      toolCallId: `subagent_${++turn.partSeq}_${index}`,
+      emitted: false,
+      completed: false,
+      startedAt: Date.now(),
+    }))
+    ;(turn.nativeSubagentCalls ??= new Map()).set(acpToolCallId, { tasks })
+    for (const task of tasks) void this.prepareNativeSubagentTask(s, turn, task)
+  }
+
+  private async prepareNativeSubagentTask(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    task: NativeSubagentTask,
+  ): Promise<void> {
+    const sessionApi = this.ctx.session as any
+    if (
+      typeof sessionApi?.get !== "function" ||
+      typeof sessionApi?.create !== "function" ||
+      typeof sessionApi?.prompt !== "function"
+    ) {
+      // Older OpenCode cores cannot host a child session. The launch is still
+      // reported by agy in the parent, so there is nothing else to display.
+      this.diag(s, "native subagent: session API unavailable", undefined, {
+        role: task.role,
+      })
+      return
+    }
+
+    let childSessionID: string | undefined
+    try {
+      const parent: any = await Effect.runPromise(
+        sessionApi.get({ sessionID: s.sessionID }) as any,
+      )
+      const model = parent?.model ?? undefined
+      if (!model || model.providerID !== ACP_PROVIDER_ID) {
+        this.diag(s, "native subagent: parent model is not the ACP provider")
+        return
+      }
+      if (s.activeTurn !== turn || turn.finalized) return
+
+      const title = `${task.role} (@antigravity subagent)`
+      const child: any = await Effect.runPromise(
+        sessionApi.create({
+          parentID: s.sessionID,
+          title,
+          model,
+          agent: "general",
+          metadata: {
+            antigravity: {
+              nativeSubagent: true,
+              parentSessionID: s.sessionID,
+              acpSessionID: s.acpSessionId,
+              role: task.role,
+            },
+          },
+        }) as any,
+      )
+      childSessionID = typeof child?.id === "string" ? child.id : undefined
+      if (!childSessionID) throw new Error("OpenCode returned no child session id")
+
+      task.childSessionID = childSessionID
+      const replay: NativeSubagentReplay = {
+        childSessionID,
+        parentSessionID: s.sessionID,
+        parentAcpSessionID: s.acpSessionId ?? "",
+        role: task.role,
+        prompt: task.prompt,
+        startedAt: task.startedAt,
+        emittedEntryIds: new Set(),
+        finished: false,
+        parentTurnDone: false,
+        task,
+        turn,
+      }
+      task.replay = replay
+      this.subagentReplays.set(childSessionID, replay)
+      this.nativeSubagentChildren.add(childSessionID)
+      if (this.nativeSubagentChildren.size > 512) {
+        const oldest = this.nativeSubagentChildren.values().next().value
+        if (typeof oldest === "string") this.nativeSubagentChildren.delete(oldest)
+      }
+
+      if (s.activeTurn === turn && !turn.finalized) {
+        this.emitNativeSubagentTaskCall(turn, replay, task)
+      }
+      if (turn.finalized || replay.finished || !this.subagentReplays.has(childSessionID)) {
+        this.completeNativeSubagentReplay(
+          replay,
+          undefined,
+          "The Antigravity turn ended before this subagent transcript view started.",
+        )
+        return
+      }
+
+      const prompt = sessionApi.prompt({
+        sessionID: childSessionID,
+        text: task.prompt.trim() || task.role,
+        metadata: {
+          antigravity: {
+            nativeSubagent: true,
+            role: task.role,
+            parentSessionID: s.sessionID,
+          },
+        },
+      }) as Effect.Effect<any, any>
+      Effect.runFork(
+        prompt.pipe(
+          Effect.catch((error: unknown) =>
+            Effect.sync(() => {
+              const message = error instanceof Error ? error.message : String(error)
+              this.completeNativeSubagentReplay(replay, undefined, message)
+            }),
+          ),
+        ),
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.diag(s, "native subagent: could not create the child session", message, {
+        role: task.role,
+      })
+      if (childSessionID) {
+        const replay = this.subagentReplays.get(childSessionID)
+        if (replay) this.completeNativeSubagentReplay(replay, undefined, message)
+      }
+    }
+  }
+
+  private emitNativeSubagentTaskCall(
+    turn: ActiveTurn,
+    replay: NativeSubagentReplay,
+    task: NativeSubagentTask,
+  ): void {
+    if (task.emitted || task.completed) return
+    this.closeOpenBlocks(turn)
+    const input = {
+      agent: "antigravity",
+      description: task.role,
+      prompt: task.prompt,
+    }
+    const jsonInput = JSON.stringify(input)
+    ;(turn.nativeToolText ??= new Map()).set(
+      task.toolCallId,
+      `subagent\n${task.role}\n${jsonInput}`,
+    )
+    this.emitPart(turn, {
+      type: "tool-input-start",
+      id: task.toolCallId,
+      toolName: "subagent",
+      providerExecuted: true,
+    })
+    this.emitPart(turn, {
+      type: "tool-input-delta",
+      id: task.toolCallId,
+      delta: jsonInput,
+    })
+    this.emitPart(turn, {
+      type: "tool-input-end",
+      id: task.toolCallId,
+    })
+    this.emitPart(turn, {
+      type: "tool-call",
+      toolCallId: task.toolCallId,
+      toolName: "subagent",
+      input: jsonInput,
+      providerExecuted: true,
+      providerMetadata: {
+        [ACP_PROVIDER_ID]: {
+          acp: true,
+          nativeSubagent: true,
+          role: task.role,
+          conversationId: replay.conversationId,
+        },
+      },
+    })
+    task.emitted = true
+  }
+
+  private completeNativeSubagentReplay(
+    replay: NativeSubagentReplay,
+    finalText?: string,
+    error?: string,
+  ): void {
+    if (replay.finished) return
+    replay.finished = true
+    this.subagentReplays.delete(replay.childSessionID)
+    const turn = replay.turn
+    const task = replay.task
+    if (turn && task) this.finishNativeSubagentTask(turn, task, { finalText, error })
+  }
+
+  private finishNativeSubagentTask(
+    turn: ActiveTurn,
+    task: NativeSubagentTask,
+    opts: { finalText?: string; error?: string; note?: string; stopReplay?: boolean } = {},
+  ): void {
+    if (task.completed) return
+    task.completed = true
+    if (task.replay && opts.stopReplay !== false) {
+      task.replay.finished = true
+      this.subagentReplays.delete(task.replay.childSessionID)
+    }
+    for (const [key, call] of turn.nativeSubagentCalls ?? []) {
+      if (call.tasks.every((item) => item.completed)) {
+        turn.nativeSubagentCalls?.delete(key)
+      }
+    }
+    if (!task.emitted) return
+    const childSessionID = task.childSessionID
+    if (!childSessionID) return
+
+    const text = opts.finalText?.trim()
+    const note = opts.note?.trim()
+    const body = text
+      ? text
+      : opts.error
+        ? `The Antigravity subagent failed: ${opts.error}`
+        : note
+          ? note
+          : "The Antigravity subagent finished without a text transcript."
+    const state = opts.error ? "error" : "completed"
+    const output = `<task id="${childSessionID}" state="${state}">\n<task_result>\n${body}\n</task_result>\n</task>`
+    const metadata: Record<string, unknown> = {
+      sessionID: childSessionID,
+      // Legacy v1 UIs read `sessionId`; harmless on v2.
+      sessionId: childSessionID,
+      parentSessionId: task.replay?.parentSessionID,
+      antigravity: {
+        nativeSubagent: true,
+        conversationId: task.replay?.conversationId,
+        role: task.role,
+      },
+    }
+    if (task.replay?.conversationId) {
+      metadata.antigravityConversationId = task.replay.conversationId
+    }
+    this.emitPart(turn, {
+      type: "tool-result",
+      toolCallId: task.toolCallId,
+      toolName: "subagent",
+      result: {
+        title: task.role,
+        metadata: metadata as any,
+        output,
+      },
+      isError: Boolean(opts.error),
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+    })
+  }
+
+  private finishAllNativeSubagents(turn: ActiveTurn, reason: string): void {
+    turn.finalized = true
+    const calls = [...(turn.nativeSubagentCalls?.values() ?? [])]
+    turn.nativeSubagentCalls?.clear()
+    for (const call of calls) {
+      for (const task of call.tasks) {
+        if (task.completed) continue
+        if (task.replay) {
+          // Keep reading after the parent turn: the child writes its closing
+          // assistant step just after it messages the parent. The replay pump
+          // stops on its own once the transcript settles.
+          task.replay.parentTurnDone = true
+          task.replay.parentTurnDoneAt = Date.now()
+        }
+        if (task.emitted) {
+          this.finishNativeSubagentTask(turn, task, {
+            stopReplay: false,
+            note:
+              reason === "interrupted"
+                ? "The Antigravity turn was interrupted while this subagent was still running. Its native transcript is in the child session."
+                : "Antigravity's native subagent transcript is in the linked child session.",
+          })
+        } else {
+          task.completed = true
+        }
+      }
+    }
+  }
+
   /** Closes agy's ask_question call; the OpenCode question part shows the answer. */
   private settleNativeToolForUserInput(turn: ActiveTurn, toolCallId: string): void {
     const toolName = turn.activeNativeTools.get(toolCallId)
@@ -2367,6 +2765,7 @@ export class SessionBridgeManager {
     }
     turn.pendingMcpCalls.clear()
     turn.dispatchedCallIds.clear()
+    this.finishAllNativeSubagents(turn, "turn-ended")
 
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
@@ -2390,6 +2789,29 @@ export class SessionBridgeManager {
       s.activeTurn = undefined
     }
     this.notifyChanged(s.sessionID)
+  }
+
+  /**
+   * A no-op model response for a harness notice that must not reach agy or be
+   * shown. `localStatus` keeps it out of handoff history, like the other local
+   * status streams.
+   */
+  private createImmediateFinishStream(
+    rawFinish: string,
+  ): ReadableStream<LanguageModelV3StreamPart> {
+    const localMeta = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } as const
+    return new ReadableStream<LanguageModelV3StreamPart>({
+      start: (controller) => {
+        controller.enqueue({ type: "stream-start", warnings: [] })
+        controller.enqueue({
+          type: "finish",
+          finishReason: { unified: "stop", raw: rawFinish },
+          usage: buildUsage(),
+          ...localMeta,
+        })
+        controller.close()
+      },
+    })
   }
 
   private createImmediateTextStream(
@@ -2423,6 +2845,257 @@ export class SessionBridgeManager {
           ...localMeta,
         })
         controller.close()
+      },
+    })
+  }
+
+  private emitNativeReplayEntry(
+    emit: (part: LanguageModelV3StreamPart) => void,
+    replay: NativeSubagentReplay,
+    entry: NativeTranscriptEntry,
+  ): void {
+    if (entry.kind === "reasoning") {
+      const id = `sr_${entry.id}`
+      emit({
+        type: "reasoning-start",
+        id,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+      })
+      emit({ type: "reasoning-delta", id, delta: entry.text })
+      emit({
+        type: "reasoning-end",
+        id,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+      })
+      return
+    }
+
+    if (entry.kind === "user" || entry.kind === "error") {
+      const id = `st_${entry.id}`
+      const text =
+        entry.kind === "user"
+          ? `\n\n**User message**\n\n${entry.text}\n\n`
+          : `\n\n**Error**\n\n${entry.message}\n\n`
+      emit({
+        type: "text-start",
+        id,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+      })
+      emit({ type: "text-delta", id, delta: text })
+      emit({
+        type: "text-end",
+        id,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+      })
+      return
+    }
+
+    if (entry.kind === "assistant") {
+      const id = `st_${entry.id}`
+      emit({
+        type: "text-start",
+        id,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+      })
+      emit({ type: "text-delta", id, delta: entry.text })
+      emit({
+        type: "text-end",
+        id,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+      })
+      return
+    }
+
+    if (entry.kind !== "tool" || entry.status === "running") return
+    const input = entry.input as Record<string, unknown> | undefined
+    const lower = entry.name.trim().toLowerCase()
+    let toolName = `acp_${entry.name.replace(/[^a-zA-Z0-9_-]/g, "_")}`
+    let toolInput: Record<string, unknown> = {
+      ...(input && typeof input === "object" ? input : { input }),
+    }
+    if (lower === "run_command" || lower === "bash" || lower === "shell") {
+      const command =
+        (typeof input?.CommandLine === "string" && input.CommandLine) ||
+        (typeof input?.command === "string" && input.command) ||
+        entry.name
+      toolName = "shell"
+      toolInput = {
+        command,
+        description: typeof input?.toolSummary === "string" ? input.toolSummary : command,
+      }
+    } else if (lower === "read_file" || lower === "view_file" || lower === "read") {
+      const filePath =
+        (typeof input?.Path === "string" && input.Path) ||
+        (typeof input?.AbsolutePath === "string" && input.AbsolutePath) ||
+        (typeof input?.path === "string" && input.path)
+      toolName = "read"
+      toolInput = filePath ? { path: filePath, filePath } : toolInput
+    } else if (lower === "grep_search" || lower === "find_by_name") {
+      const pattern =
+        (typeof input?.Query === "string" && input.Query) ||
+        (typeof input?.Pattern === "string" && input.Pattern) ||
+        (typeof input?.query === "string" && input.query)
+      const searchPath =
+        (typeof input?.SearchPath === "string" && input.SearchPath) ||
+        (typeof input?.SearchDirectory === "string" && input.SearchDirectory)
+      toolName = lower === "grep_search" ? "grep" : "glob"
+      toolInput = {
+        ...(pattern ? { pattern, query: pattern } : {}),
+        ...(searchPath ? { path: searchPath } : {}),
+      }
+    }
+
+    const callId = `nt_${entry.id}`
+    const jsonInput = JSON.stringify(toolInput)
+    emit({
+      type: "tool-input-start",
+      id: callId,
+      toolName,
+      providerExecuted: true,
+    })
+    emit({ type: "tool-input-delta", id: callId, delta: jsonInput })
+    emit({ type: "tool-input-end", id: callId })
+    emit({
+      type: "tool-call",
+      toolCallId: callId,
+      toolName,
+      input: jsonInput,
+      providerExecuted: true,
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+    })
+    emit({
+      type: "tool-result",
+      toolCallId: callId,
+      toolName,
+      result: entry.output ?? (entry.status === "failed" ? "Tool failed." : "Tool completed."),
+      isError: entry.status === "failed",
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+    })
+  }
+
+  private createNativeSubagentReplayStream(
+    replay: NativeSubagentReplay,
+    abortSignal?: AbortSignal,
+  ): ReadableStream<LanguageModelV3StreamPart> {
+    const bridge = this
+    return new ReadableStream<LanguageModelV3StreamPart>({
+      start(controller) {
+        let closed = false
+        const emit = (part: LanguageModelV3StreamPart) => {
+          if (closed) return
+          try {
+            controller.enqueue(part)
+          } catch {
+            closed = true
+          }
+        }
+        const finish = (finalText?: string, error?: string) => {
+          if (closed) return
+          bridge.completeNativeSubagentReplay(replay, finalText, error)
+          try {
+            controller.close()
+          } catch {}
+          closed = true
+        }
+        emit({ type: "stream-start", warnings: [] })
+        void (async () => {
+          let finalText = ""
+          let error: string | undefined
+          let lastSignature = ""
+          let stableSince = Date.now()
+          const deadline = Date.now() + 30 * 60 * 1000
+          try {
+            while (!replay.finished) {
+              if (abortSignal?.aborted) break
+              if (!replay.conversationId) {
+                const resolved = await resolveNativeSubagent({
+                  rootSessionId: replay.parentAcpSessionID,
+                  launch: { role: replay.role, prompt: replay.prompt },
+                  claimed: bridge.claimedSubagentConversations,
+                  sinceMs: replay.startedAt,
+                  rawOutput: replay.task?.rawOutput,
+                })
+                if (resolved) {
+                  replay.conversationId = resolved.conversationId
+                  bridge.claimedSubagentConversations.add(resolved.conversationId)
+                  if (bridge.claimedSubagentConversations.size > 512) {
+                    bridge.claimedSubagentConversations.clear()
+                    bridge.claimedSubagentConversations.add(resolved.conversationId)
+                  }
+                }
+              }
+              if (replay.conversationId) {
+                const transcript = await readNativeSubagentTranscript({
+                  conversationId: replay.conversationId,
+                  prompt: replay.prompt,
+                })
+                for (const entry of transcript.entries) {
+                  if (replay.emittedEntryIds.has(entry.id)) continue
+                  if (entry.kind === "tool" && entry.status === "running") continue
+                  bridge.emitNativeReplayEntry(emit, replay, entry)
+                  replay.emittedEntryIds.add(entry.id)
+                }
+                if (transcript.finalText) finalText = transcript.finalText
+                const last = transcript.entries.at(-1)
+                const signature = `${transcript.entries.length}:${last?.id ?? ""}:${last?.kind ?? ""}`
+                if (signature !== lastSignature) {
+                  lastSignature = signature
+                  stableSince = Date.now()
+                }
+                // A planner reply with text and no tool calls ends the child's
+                // turn. Wait briefly for the next line so an interim status is
+                // not mistaken for the final answer.
+                if (transcript.complete && Date.now() - stableSince >= 500) break
+              }
+              if (replay.finished) break
+              if (replay.parentTurnDone) {
+                replay.parentTurnDoneAt ??= Date.now()
+                // The child's closing step can land just after the parent
+                // replies; keep tailing for a short grace period.
+                if (Date.now() - replay.parentTurnDoneAt >= 15_000) break
+              }
+              if (Date.now() > deadline) {
+                error = "Timed out while reading the Antigravity subagent transcript."
+                break
+              }
+              await new Promise((resolve) => setTimeout(resolve, 500))
+            }
+          } catch (cause) {
+            error =
+              cause instanceof Error ? cause.message : String(cause ?? "Transcript read failed")
+          }
+          if (!finalText && replay.emittedEntryIds.size === 0 && !error) {
+            const note = replay.parentTurnDone
+              ? "The Antigravity turn ended before this subagent's transcript was available."
+              : "No transcript was found for this Antigravity subagent. Its native conversation is still in Antigravity's profile."
+            const id = "st_note"
+            emit({
+              type: "text-start",
+              id,
+              providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+            })
+            emit({ type: "text-delta", id, delta: note })
+            emit({
+              type: "text-end",
+              id,
+              providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+            })
+          }
+          emit({
+            type: "finish",
+            finishReason: { unified: "stop", raw: error ? "subagent_error" : "end_turn" },
+            usage: buildUsage(),
+            providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, nativeSubagent: true } },
+          })
+          finish(finalText, error)
+        })()
+      },
+      cancel() {
+        bridge.completeNativeSubagentReplay(
+          replay,
+          undefined,
+          "The subagent transcript view was cancelled.",
+        )
       },
     })
   }
@@ -2476,6 +3149,17 @@ export class SessionBridgeManager {
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
+        const nativeReplay = bridge.subagentReplays.get(sessionID)
+        if (nativeReplay) {
+          return {
+            stream: bridge.createNativeSubagentReplayStream(nativeReplay, options.abortSignal),
+          }
+        }
+        if (!bridge.sessions.get(sessionID)?.activeTurn && bridge.isNativeSubagentNotice(options.prompt)) {
+          return {
+            stream: bridge.createImmediateFinishStream("native_subagent_notice"),
+          }
+        }
         const s = bridge.getOrCreateSession(sessionID)
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
