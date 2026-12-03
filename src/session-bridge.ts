@@ -262,10 +262,10 @@ interface WarmSpare {
 
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
-// v2: catalog shape changed (configOptionOnly variants for models without
-// per-effort ACP model ids, e.g. Orchestrator). Bumping the key invalidates
-// caches written by older plugin versions instead of waiting out the TTL.
-const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v2"
+// v3: drop synthetic configOptionOnly variants fabricated from the initial
+// model's `thought_level` (Orchestrator models do not offer `thought_level`
+// and reject it with ACP -32602). Bumping the key invalidates stale v2 caches.
+const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v3"
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
 
 /**
@@ -3762,14 +3762,24 @@ export class SessionBridgeManager {
               if (target.thoughtLevel && !configOptionThought) {
                 await proc
                   .setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
-                  .catch(() => {})
+                  .catch((err) => {
+                    bridge.diag(s, "Failed to apply thought_level config option", err, {
+                      model: target.baseModelId,
+                      thoughtLevel: target.thoughtLevel,
+                    })
+                  })
               }
             }
           }
           if (configOptionThought !== undefined) {
             await proc
               .setConfigOption(acpSessionId, "thought_level", configOptionThought)
-              .catch(() => {})
+              .catch((err) => {
+                bridge.diag(s, "Failed to apply thought_level config option", err, {
+                  model: target.acpModelId,
+                  thoughtLevel: configOptionThought,
+                })
+              })
           }
           s.lastModelId = selectionKey
         }

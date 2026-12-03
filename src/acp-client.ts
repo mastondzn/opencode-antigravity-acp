@@ -210,24 +210,14 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
     name: "Orchestrator (Neon)",
     family: "gemini-pro-orchestrator-neon",
     defaultAcpModelId: "gemini-pro-orchestrator-neon",
-    variants: [
-      { id: "low", acpModelId: "gemini-pro-orchestrator-neon", thoughtLevel: "low", configOptionOnly: true },
-      { id: "medium", acpModelId: "gemini-pro-orchestrator-neon", thoughtLevel: "medium", configOptionOnly: true },
-      { id: "high", acpModelId: "gemini-pro-orchestrator-neon", thoughtLevel: "high", configOptionOnly: true },
-      { id: "xhigh", acpModelId: "gemini-pro-orchestrator-neon", thoughtLevel: "xhigh", configOptionOnly: true },
-    ],
+    variants: [],
   },
   {
     id: "gemini-pro-orchestrator-g1-pro",
     name: "Orchestrator (Argon)",
     family: "gemini-pro-orchestrator-g1-pro",
     defaultAcpModelId: "gemini-pro-orchestrator-g1-pro",
-    variants: [
-      { id: "low", acpModelId: "gemini-pro-orchestrator-g1-pro", thoughtLevel: "low", configOptionOnly: true },
-      { id: "medium", acpModelId: "gemini-pro-orchestrator-g1-pro", thoughtLevel: "medium", configOptionOnly: true },
-      { id: "high", acpModelId: "gemini-pro-orchestrator-g1-pro", thoughtLevel: "high", configOptionOnly: true },
-      { id: "xhigh", acpModelId: "gemini-pro-orchestrator-g1-pro", thoughtLevel: "xhigh", configOptionOnly: true },
-    ],
+    variants: [],
   },
   {
     id: "gemini-3.8-flash",
@@ -275,7 +265,21 @@ function cleanDisplayName(raw: string | undefined, fallback: string): string {
   return (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback
 }
 
-export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredModel[] {
+function extractThoughtLevelOptions(configOptions: unknown): readonly string[] {
+  if (!Array.isArray(configOptions)) return []
+  const thoughtOpt = configOptions.find(
+    (c: any) => c?.id === "thought_level" || c?.category === "thought_level",
+  )
+  if (!Array.isArray(thoughtOpt?.options)) return []
+  return thoughtOpt.options
+    .map((o: any) => String(o?.value ?? "").trim())
+    .filter((v: string) => v.length > 0)
+}
+
+export function buildModelCatalog(
+  sessionResult: any,
+  perModelThoughtLevels?: ReadonlyMap<string, readonly string[]>,
+): readonly AcpDiscoveredModel[] {
   const availableModels: Array<{ modelId: string; name?: string }> =
     sessionResult?.models?.availableModels ?? []
   const configOptions: Array<any> = sessionResult?.configOptions ?? []
@@ -337,16 +341,14 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
       matchedAvailIds.add(m.modelId)
     }
 
-    // Models without per-effort ACP model entries (e.g. the Orchestrator
-    // models, where `agy acp` advertises `thought_level` choices but no
-    // `<base>-<level>` model ids) still expose effort choices through the
-    // `thought_level` session config option. Publish those choices as
-    // config-option variants (acpModelId = base id) so OpenCode shows a
-    // thinking-level selector; the bridge dispatches them via
-    // `session/set_config_option` after `session/set_model` (t3code-style)
-    // instead of relying on per-effort model ids.
-    if (variants.length === 0 && Array.isArray(thoughtOpt?.options) && thoughtOrder.length > 0) {
-      for (const level of thoughtOrder) {
+    // Only attach config-option variants when a per-model probe explicitly
+    // confirmed `thought_level` choices for this specific model. The initial
+    // `session/new` `configOptions` only describe the default active model
+    // (e.g. Gemini 4 Neon) — models such as Orchestrator drop `thought_level`
+    // once selected and reject it with ACP -32602.
+    const probedLevels = perModelThoughtLevels?.get(base.value)
+    if (variants.length === 0 && probedLevels && probedLevels.length > 0) {
+      for (const level of probedLevels) {
         variants.push({
           id: level,
           acpModelId: base.value,
@@ -1055,9 +1057,28 @@ export async function discoverAcpModels(
   try {
     await proc.initialize()
     const sess = await proc.newSession({ cwd, mcpServers: [] })
-    const catalog = buildModelCatalog(sess)
-    if (sess?.sessionId) {
-      await proc.closeSession(String(sess.sessionId))
+    let catalog = buildModelCatalog(sess)
+    const sid = sess?.sessionId ? String(sess.sessionId) : undefined
+    if (sid) {
+      const modelsWithoutSuffixVariants = catalog.filter((m) => m.variants.length === 0)
+      if (modelsWithoutSuffixVariants.length > 0) {
+        const perModelThoughtLevels = new Map<string, readonly string[]>()
+        for (const model of modelsWithoutSuffixVariants) {
+          try {
+            const res = await proc.setConfigOption(sid, "model", model.id)
+            const levels = extractThoughtLevelOptions(res?.configOptions)
+            if (levels.length > 0) {
+              perModelThoughtLevels.set(model.id, levels)
+            }
+          } catch {
+            // Ignore per-model probe failures; keep model with no synthetic variants.
+          }
+        }
+        if (perModelThoughtLevels.size > 0) {
+          catalog = buildModelCatalog(sess, perModelThoughtLevels)
+        }
+      }
+      await proc.closeSession(sid)
     }
     return catalog
   } finally {
