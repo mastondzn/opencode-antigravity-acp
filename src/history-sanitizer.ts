@@ -69,10 +69,17 @@ function summarizeToolResultValue(result: any): string {
   return stringifyCompact(result, 6000);
 }
 
+const BRIDGED_NATIVE_TOOL_NAMES = new Set(['read', 'write', 'edit', 'bash', 'shell', 'todowrite', 'subagent']);
+
 /**
  * Rewrites Antigravity providerExecuted (hosted) tool calls/results into plain text blocks
  * when a non-Antigravity model runs next, preventing Anthropic/OpenAI protocol serializers
- * from rejecting unfamiliar server-executed tool names.
+ * from rejecting unfamiliar server-executed tool names or assistant-role tool-result parts.
+ *
+ * OpenCode strips foreign `providerMetadata` when replaying history to a different provider,
+ * so bridged native tools (`read`, `write`, `edit`, `bash`, `shell`, `todowrite`, `subagent`)
+ * and any `providerExecuted` assistant tool parts without foreign provider metadata must also
+ * be rewritten — otherwise OpenAI Chat rejects the assistant `tool-result` part.
  */
 export function sanitizeForNonAcpModel(messages: any[]): void {
   for (let i = 0; i < messages.length; i++) {
@@ -102,22 +109,29 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
       }
 
       if (msg.role === 'assistant') {
+        const toolName = String(part.name ?? part.toolName ?? 'tool');
+        const metaKeys =
+          part.providerMetadata && typeof part.providerMetadata === 'object' ? Object.keys(part.providerMetadata) : [];
+        const hasForeignProviderMeta = metaKeys.some((k) => k !== ACP_PROVIDER_ID);
         const isAcpHosted =
           (part.type === 'tool-call' || part.type === 'tool-result') &&
-          part.providerExecuted === true &&
-          (Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) || String(part.name ?? '').startsWith('acp_'));
+          (part.providerExecuted === true || part.type === 'tool-result') &&
+          (Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
+            toolName.startsWith('acp_') ||
+            BRIDGED_NATIVE_TOOL_NAMES.has(toolName) ||
+            !hasForeignProviderMeta);
 
         if (isAcpHosted) {
           changed = true;
           if (part.type === 'tool-call') {
             nextContent.push({
               type: 'text',
-              text: `[Antigravity tool call \`${part.name}\`: ${stringifyCompact(part.input, 1200)}]`,
+              text: `[Antigravity tool call \`${toolName}\`: ${stringifyCompact(part.input, 1200)}]`,
             });
           } else {
             nextContent.push({
               type: 'text',
-              text: `[Antigravity tool \`${part.name}\` result: ${summarizeToolResultValue(part.result)}]`,
+              text: `[Antigravity tool \`${toolName}\` result: ${summarizeToolResultValue(part.result ?? part.output)}]`,
             });
           }
           continue;

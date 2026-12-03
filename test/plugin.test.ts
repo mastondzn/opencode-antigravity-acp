@@ -2122,11 +2122,61 @@ describe('History sanitizer & cross-model context handoff', () => {
             providerExecuted: true,
             providerMetadata: { 'antigravity-acp': { acp: true } },
           },
+          // Bridged native tools whose providerMetadata was stripped by OpenCode on cross-provider switch
+          {
+            type: 'tool-call',
+            id: 'call_edit_1',
+            name: 'edit',
+            input: { path: '/repo/a.ts', oldString: 'a', newString: 'b' },
+            providerExecuted: true,
+          },
+          {
+            type: 'tool-result',
+            id: 'call_edit_1',
+            name: 'edit',
+            result: { type: 'text', value: '--- /repo/a.ts\n+++ /repo/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b' },
+            providerExecuted: true,
+          },
+          {
+            type: 'tool-call',
+            id: 'call_todo_1',
+            name: 'todowrite',
+            input: { todos: [{ content: 'Ship fix', status: 'completed' }] },
+            providerExecuted: true,
+          },
+          {
+            type: 'tool-result',
+            id: 'call_todo_1',
+            name: 'todowrite',
+            result: { type: 'text', value: 'Todos updated: 1/1 completed' },
+            providerExecuted: true,
+          },
+          // Normal host-executed tool call must be preserved
+          {
+            type: 'tool-call',
+            id: 'call_host_1',
+            name: 'read',
+            input: { path: '/repo/b.ts' },
+          },
+          // Foreign provider hosted tool with its own providerMetadata must be preserved
+          {
+            type: 'tool-call',
+            id: 'call_anth_1',
+            name: 'web_search',
+            input: { query: 'opencode' },
+            providerExecuted: true,
+            providerMetadata: { anthropic: { type: 'server_tool_use' } },
+          },
         ],
       },
     ];
     sanitizeForNonAcpModel(nonAcpMsgs);
-    expect(nonAcpMsgs[0].content[0].type).toBe('text');
+    expect(nonAcpMsgs[0].content.map((p: any) => p.type)).toEqual(['text', 'tool-call', 'tool-call']);
+    expect(nonAcpMsgs[0].content[0].text).toContain('`acp_bash`');
+    expect(nonAcpMsgs[0].content[0].text).toContain('`edit`');
+    expect(nonAcpMsgs[0].content[0].text).toContain('`todowrite`');
+    expect(nonAcpMsgs[0].content[1].id).toBe('call_host_1');
+    expect(nonAcpMsgs[0].content[2].id).toBe('call_anth_1');
 
     const acpMsgs = [
       {
