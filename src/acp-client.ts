@@ -409,6 +409,17 @@ export function resolveAcpModelTarget(
   };
 }
 
+export type AcpProcessRecordEvent =
+  | {
+      readonly type: 'spawn';
+      readonly pid?: number;
+      readonly binary: string;
+      readonly args: readonly string[];
+      readonly cwd: string;
+    }
+  | { readonly type: 'frame'; readonly direction: 'in' | 'out'; readonly message: unknown }
+  | { readonly type: 'stderr'; readonly line: string };
+
 export interface AcpProcessOptions {
   readonly cwd: string;
   readonly binaryPath?: string;
@@ -420,6 +431,8 @@ export interface AcpProcessOptions {
   readonly onElicitation?: (params: AcpElicitationRequestParams) => Promise<AcpElicitationResponse>;
   readonly onExit?: (code: number | null, signal: NodeJS.Signals | null, stderrTail: string) => void;
   readonly onLog?: (level: 'warn' | 'debug', message: string, meta?: Record<string, unknown>) => void;
+  /** Opt-in ACP traffic recorder (spawn, JSON-RPC frames, stderr). */
+  readonly onRecord?: (event: AcpProcessRecordEvent) => void;
 }
 
 interface PendingRpc {
@@ -520,6 +533,13 @@ export class AcpProcess {
       env: buildAgySpawnEnv(),
       detached: process.platform !== 'win32',
     });
+    this.options.onRecord?.({
+      type: 'spawn',
+      pid: this.proc.pid,
+      binary,
+      args: [...args],
+      cwd: options.cwd,
+    });
 
     this.proc.stdin.on('error', (err) => {
       this.closed = true;
@@ -556,6 +576,7 @@ export class AcpProcess {
         if (!line.trim()) continue;
         this.stderrLines.push(line);
         if (this.stderrLines.length > MAX_STDERR_LINES) this.stderrLines.shift();
+        this.options.onRecord?.({ type: 'stderr', line });
       }
     });
 
@@ -589,6 +610,10 @@ export class AcpProcess {
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  get pid(): number | undefined {
+    return this.proc.pid;
   }
 
   private notifyExit(code: number | null, signal: NodeJS.Signals | null, tail: string): void {
@@ -658,8 +683,10 @@ export class AcpProcess {
       this.options.onLog?.('warn', 'Ignoring malformed ACP JSON line', {
         line: line.slice(0, 500),
       });
+      this.options.onRecord?.({ type: 'frame', direction: 'in', message: { malformed: line.slice(0, 500) } });
       return;
     }
+    this.options.onRecord?.({ type: 'frame', direction: 'in', message: msg });
 
     // Response to an outbound request
     if (msg.id !== undefined && msg.method === undefined) {
@@ -770,6 +797,7 @@ export class AcpProcess {
     ) {
       return false;
     }
+    this.options.onRecord?.({ type: 'frame', direction: 'out', message: payload });
     try {
       let ok = true;
       this.proc.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {

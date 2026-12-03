@@ -8,6 +8,33 @@ export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i;
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i;
 
+/**
+ * `agy acp` reports upstream failures as a standalone agent message chunk
+ * (`API error (attempt 1): RESOURCE_EXHAUSTED (code 429): ...`), but assistant
+ * prose legitimately mentions those same tokens — e.g. a reply comparing
+ * quota-handling implementations can stream `RESOURCE_EXHAUSTED` inside a
+ * markdown table. Matching the broad abort pattern against any text chunk
+ * therefore kills healthy turns mid-answer.
+ *
+ * Only treat a message chunk as an upstream failure when it is itself an error
+ * report: the `API error (attempt N)` shape, or a short chunk that starts with
+ * a bare quota/permission token. Mid-sentence mentions never qualify.
+ */
+export function isApiErrorChunk(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || trimmed.length > 1000) return false;
+  if (/^(?:⚠️?\s*)?API error \(attempt \d+\)/i.test(trimmed)) return true;
+  if (trimmed.length > 300) return false;
+  if (
+    !/^(?:⚠️?\s*)?(?:RESOURCE_EXHAUSTED\b|Individual quota reached\b|PERMISSION_DENIED\b|\(code (?:429|403)\))/i.test(
+      trimmed,
+    )
+  ) {
+    return false;
+  }
+  return API_ERROR_ABORT_PATTERN.test(trimmed);
+}
+
 const ALLOWED_INSTRUCTION_KEYS = new Set([
   'core/instructions',
   'core/skill-guidance',

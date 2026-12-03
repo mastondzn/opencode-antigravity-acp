@@ -20,9 +20,11 @@ import {
   type AcpPermissionOutcome,
   type AcpPermissionRequestParams,
   type AcpProcessOptions,
+  type AcpProcessRecordEvent,
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from './acp-client.js';
+import { createAcpRecorder, type AcpRecorder } from './acp-record.js';
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
@@ -30,6 +32,7 @@ import {
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
   hasUnseenNonAcpAssistantHistory,
+  isApiErrorChunk,
   isSyntheticRestartAfterError,
 } from './history-sanitizer.js';
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from './mcp-relay.js';
@@ -165,6 +168,8 @@ interface ActiveTurn {
   flushTimer?: ReturnType<typeof setTimeout>;
   promptSettled: boolean;
   abortedOnApiError?: boolean;
+  /** Count of agent text chunks emitted this turn (breaker diagnostics). */
+  textChunks?: number;
   promptResult?: AcpPromptResult;
   promptError?: Error;
 }
@@ -624,6 +629,8 @@ export class SessionBridgeManager {
   /** Native child conversations already assigned to a task, so siblings never double-claim. */
   private claimedSubagentConversations = new Set<string>();
   private readonly backgroundSubagentDetachMs: number;
+  /** Opt-in ACP turn recorder (`ANTIGRAVITY_ACP_RECORD`); no-op when disabled. */
+  private readonly recorder: AcpRecorder;
 
   constructor(
     ctx: Plugin.Context,
@@ -634,6 +641,8 @@ export class SessionBridgeManager {
       readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>;
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess;
+      /** Injectable recorder for tests; defaults to env-configured recorder. */
+      readonly recorder?: AcpRecorder;
       /** Quiet period before detaching Turn 1 while a background native subagent runs. */
       readonly backgroundSubagentDetachMs?: number;
     },
@@ -645,6 +654,12 @@ export class SessionBridgeManager {
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd));
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts));
     this.backgroundSubagentDetachMs = options?.backgroundSubagentDetachMs ?? BACKGROUND_SUBAGENT_DETACH_MS;
+    this.recorder = options?.recorder ?? createAcpRecorder();
+    this.recorder.record('bridge.start', {
+      cwd: defaultCwd,
+      pid: process.pid,
+      recordDirectory: this.recorder.directory,
+    });
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog;
     }
@@ -666,6 +681,35 @@ export class SessionBridgeManager {
         return;
       }
     }
+  }
+
+  private recordSession(s: BridgeSession | undefined, kind: string, data?: unknown): void {
+    if (!this.recorder.enabled) return;
+    this.recorder.record(kind, data, {
+      sessionID: s?.sessionID,
+      acpSessionID: s?.acpSessionId,
+      pid: s?.proc?.pid,
+    });
+  }
+
+  private recordProcEvent(
+    event: AcpProcessRecordEvent,
+    context: { sessionID?: string; acpSessionID?: string; pid?: number },
+  ): void {
+    if (!this.recorder.enabled) return;
+    if (event.type === 'spawn') {
+      this.recorder.record(
+        'proc.spawn',
+        { binary: event.binary, args: event.args, cwd: event.cwd },
+        { ...context, pid: event.pid },
+      );
+      return;
+    }
+    if (event.type === 'frame') {
+      this.recorder.record(event.direction === 'in' ? 'rpc.in' : 'rpc.out', event.message, context);
+      return;
+    }
+    this.recorder.record('proc.stderr', { line: event.line }, context);
   }
 
   getModels(): readonly AcpDiscoveredModel[] {
@@ -1028,6 +1072,12 @@ export class SessionBridgeManager {
             : Promise.resolve({ outcome: 'cancelled' as const }),
         onElicitation: (params) =>
           holder.owner ? this.handleElicitation(holder.owner, params) : Promise.resolve({ action: 'decline' as const }),
+        onRecord: (event) =>
+          this.recordProcEvent(event, {
+            sessionID: holder.owner?.sessionID ?? 'warm-spare',
+            acpSessionID: holder.owner?.acpSessionId,
+            pid: event.type === 'spawn' ? event.pid : holder.owner?.proc?.pid,
+          }),
         onExit: (code, signal, tail) => {
           this.activeProcs.delete(proc);
           const owner = holder.owner;
@@ -1389,6 +1439,12 @@ export class SessionBridgeManager {
     rawFinish: string,
     local = false,
   ): void {
+    this.recordSession(s, 'turn.finish', {
+      finishReason: rawFinish,
+      text,
+      local,
+      textChunks: turn.textChunks ?? 0,
+    });
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer);
       turn.flushTimer = undefined;
@@ -1706,6 +1762,12 @@ export class SessionBridgeManager {
           onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onElicitation: (params) => this.handleElicitation(s, params),
+          onRecord: (event) =>
+            this.recordProcEvent(event, {
+              sessionID: s.sessionID,
+              acpSessionID: s.acpSessionId,
+              pid: event.type === 'spawn' ? event.pid : s.proc?.pid,
+            }),
           onExit: (code, signal, tail) => {
             this.handleProcExit(s, proc, code, signal, tail, disposedByBridge);
           },
@@ -1880,6 +1942,12 @@ export class SessionBridgeManager {
     if (disposedByBridge || this.disposed || this.intentionallyDisposed.has(proc) || (s.proc && s.proc !== proc)) {
       return;
     }
+    this.recordSession(s, 'proc.exit', {
+      code,
+      signal,
+      tail: tail.slice(-4000),
+      disposedByBridge,
+    });
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split('\n').at(-1)}` : ''}`;
     s.acpSessionId = undefined;
     s.acpToolsSignature = undefined;
@@ -2286,6 +2354,9 @@ export class SessionBridgeManager {
 
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     const kind = update.sessionUpdate;
+    if (kind !== 'agent_message_chunk' && kind !== 'agent_thought_chunk') {
+      this.recordSession(s, 'session.update', update);
+    }
     if (kind === 'session_info_update' && typeof update.title === 'string' && update.title.trim()) {
       const title = update.title.trim();
       if (s.lastTitleSent !== title) {
@@ -2313,6 +2384,7 @@ export class SessionBridgeManager {
     if (kind === 'agent_thought_chunk') {
       const text = (update.content as any)?.text;
       if (typeof text !== 'string' || text.length === 0) return;
+      this.recordSession(s, 'text.chunk', { channel: 'thought', text });
       this.clearBackgroundDetachTimer(turn);
       if (turn.openTextId) {
         const tid = turn.openTextId;
@@ -2343,8 +2415,23 @@ export class SessionBridgeManager {
       const text = (update.content as any)?.text;
       if (typeof text !== 'string' || text.length === 0) return;
 
-      if (API_ERROR_ABORT_PATTERN.test(text)) {
+      const matched = API_ERROR_ABORT_PATTERN.exec(text)?.[0];
+      this.recordSession(s, 'text.chunk', {
+        channel: 'message',
+        text,
+        matched,
+        textChunksBefore: turn.textChunks ?? 0,
+      });
+
+      if (matched && isApiErrorChunk(text)) {
         turn.abortedOnApiError = true;
+        this.recordSession(s, 'breaker.trip', {
+          source: 'agent_message_chunk',
+          matched,
+          bucket: isGlobalBreakerError(text) ? 'global' : quotaBucketForModel(s.lastModelId ?? ''),
+          text,
+          textChunksBefore: turn.textChunks ?? 0,
+        });
         if (isGlobalBreakerError(text)) {
           // Fatal/auth-level: trip the global breaker and tear the session down.
           const rec = this.tripCircuitBreaker(text, 'global');
@@ -2394,6 +2481,17 @@ export class SessionBridgeManager {
         this.notifyChanged(s.sessionID);
         return;
       }
+      if (matched) {
+        // Assistant prose mentioning an error token (e.g. a markdown table
+        // about quota handling): keep streaming, never trip the breaker.
+        this.recordSession(s, 'breaker.skip', {
+          source: 'agent_message_chunk',
+          matched,
+          reason: 'not-a-standalone-error',
+          text,
+          textChunksBefore: turn.textChunks ?? 0,
+        });
+      }
 
       if (turn.openReasoningId) {
         const rid = turn.openReasoningId;
@@ -2417,6 +2515,7 @@ export class SessionBridgeManager {
         id: turn.openTextId,
         delta: text,
       });
+      turn.textChunks = (turn.textChunks ?? 0) + 1;
       if (this.hasNativeSubagentPendingOrRunning(turn)) {
         turn.sawTextAfterSubagentLaunch = true;
         this.scheduleBackgroundSubagentDetach(s, turn);
@@ -3743,6 +3842,21 @@ export class SessionBridgeManager {
           };
           s.lastContextUsed = undefined;
           s.activeTurn = turn;
+          bridge.recordSession(s, 'turn.start', {
+            modelID: s.lastModelId ?? modelID,
+            variant,
+            mode: s.mode,
+            codeMode: s.codeModeEnabled,
+            requestKind,
+            freshSession,
+            hadFreshStart,
+            handoff: needsHandoff || (hadFreshStart && nonSystemTurnCount > 1),
+            promptBlocks: promptBlocks.length,
+            promptChars: promptBlocks.reduce(
+              (sum: number, block: any) => sum + (typeof block?.text === 'string' ? block.text.length : 0),
+              0,
+            ),
+          });
           bridge.notifyChanged(sessionID);
 
           const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
@@ -3762,6 +3876,10 @@ export class SessionBridgeManager {
             pending
               .then((res) => {
                 if (turn.abortedOnApiError || bridge.disposed) return;
+                bridge.recordSession(s, 'prompt.result', {
+                  stopReason: res?.stopReason,
+                  usage: res?.usage,
+                });
                 turn.promptSettled = true;
                 turn.promptResult = res;
                 s.lastError = null;
@@ -3785,9 +3903,19 @@ export class SessionBridgeManager {
                 const error = err instanceof Error ? err : new Error(String(err));
                 turn.promptError = error;
                 bridge.clearBackgroundDetachTimer(turn);
+                bridge.recordSession(s, 'prompt.error', { message: error.message });
 
                 if (API_ERROR_ABORT_PATTERN.test(error.message)) {
                   turn.abortedOnApiError = true;
+                  bridge.recordSession(s, 'breaker.trip', {
+                    source: 'prompt.error',
+                    matched: API_ERROR_ABORT_PATTERN.exec(error.message)?.[0],
+                    bucket: isGlobalBreakerError(error.message)
+                      ? 'global'
+                      : quotaBucketForModel(s.lastModelId ?? modelID),
+                    message: error.message,
+                    textChunksBefore: turn.textChunks ?? 0,
+                  });
                   if (isGlobalBreakerError(error.message)) {
                     // Fatal/auth-level: trip the global breaker and tear the session down.
                     const rec = bridge.tripCircuitBreaker(error.message, 'global');

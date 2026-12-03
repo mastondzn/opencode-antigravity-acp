@@ -137,6 +137,21 @@ bun test
 bun run build:gui
 ```
 
+### Recording ACP turns
+
+Set `ANTIGRAVITY_ACP_RECORD=1` (or a directory path) before starting OpenCode, then reproduce the turn:
+
+```bash
+ANTIGRAVITY_ACP_RECORD=1 opencode
+```
+
+Records are NDJSON under `~/.local/share/opencode/antigravity-acp/records/` (override with `ANTIGRAVITY_ACP_RECORD_DIR`). Each event carries `kind`, `t`, peer session ids and `data`:
+
+- `proc.spawn`, `rpc.in` / `rpc.out`, `proc.stderr`, `proc.exit` — raw `agy acp` traffic and process lifecycle.
+- `turn.start`, `text.chunk`, `breaker.trip` / `breaker.skip`, `turn.finish`, `prompt.result` / `prompt.error` — bridge decisions, including which error token matched a streamed chunk and whether it halted the turn.
+
+Recording is opt-in (no I/O when disabled), keeps one file per OpenCode session, caps each at 32 MB, and prunes after 7 days or 50 files. `agy acp` additionally writes its own protocol and worker logs under `~/.gemini/antigravity-cli/log/`.
+
 ## Contributing & Security
 
 - See [CONTRIBUTING.md](./CONTRIBUTING.md) for development workflow and safety invariants.

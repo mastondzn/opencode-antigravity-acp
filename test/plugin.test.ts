@@ -24,6 +24,7 @@ import {
   extractSafeAcpContext,
   hasNonAcpAssistantHistory,
   hasUnseenNonAcpAssistantHistory,
+  isApiErrorChunk,
   isSyntheticRestartAfterError,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
@@ -709,6 +710,12 @@ describe('History sanitizer & cross-model context handoff', () => {
     expect(stripUnsafeInternalLines('keep\ntools.opencode.session_move()\nsession_move\nok')).toBe('keep\nok');
     expect(API_ERROR_ABORT_PATTERN.test('⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)')).toBe(true);
     expect(API_ERROR_ABORT_PATTERN.test('Normal response chunk')).toBe(false);
+    expect(isApiErrorChunk('⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)')).toBe(true);
+    expect(isApiErrorChunk('RESOURCE_EXHAUSTED (code 429): Individual quota reached')).toBe(true);
+    expect(isApiErrorChunk('| Rate limits | Fail-fast on `429` / `RESOURCE_EXHAUSTED` |')).toBe(false);
+    expect(isApiErrorChunk('`/`RESOURCE_EXHAUSTED` and trips a persisted 60s cooldown')).toBe(false);
+    expect(isApiErrorChunk('The breaker trips on RESOURCE_EXHAUSTED (code 429).')).toBe(false);
+    expect(isApiErrorChunk(`API error (attempt 1)\n${'detail '.repeat(200)}`)).toBe(false);
   });
 
   test('thin prompt blocks send ONLY the raw latest human prompt (zero replay)', () => {
@@ -1615,6 +1622,120 @@ describe('History sanitizer & cross-model context handoff', () => {
     expect((bridge as any).getOrCreateSession('ses-quota-1').proc).toBe(factoryCalls[0]);
     expect(factoryCalls[0]._state.prompts.length).toBe(promptsBefore + 1);
     expect(factoryCalls[0]._state.setModels).toContain('gemini-4-hydrogen-high');
+    await bridge.disposeAll();
+  });
+
+  test('assistant prose mentioning quota tokens streams to completion without tripping the breaker', async () => {
+    let onUpdateRef: any;
+    const events: Array<{ kind: string; data?: any }> = [];
+    const fake: any = {
+      get disposed() {
+        return false;
+      },
+      get isClosed() {
+        return false;
+      },
+      initialize: async () => ({}),
+      authenticate: async () => ({}),
+      newSession: async () => ({ sessionId: 'acp-prose-1' }),
+      resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+      setModel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async () => {},
+      closeSession: async () => {},
+      notifyCancel: () => {},
+      cancel: async () => {},
+      prompt: async (sid: string) => {
+        const prose =
+          '| Rate Limits & Errors | **Fail-fast circuit breaker:** aborts on attempt 1 for `429`/`403`/' +
+          '`RESOURCE_EXHAUSTED` and trips a persisted 60s cooldown |';
+        onUpdateRef?.(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: prose } });
+        onUpdateRef?.(sid, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: ' The rest of the answer streams normally.' },
+        });
+        return { stopReason: 'end_turn' };
+      },
+      dispose: async () => {},
+    };
+    const bridge = new SessionBridgeManager(makeMockCtx(), '/tmp/acp-test-dir', undefined, {
+      createProc: ({ onUpdate }) => {
+        onUpdateRef = onUpdate;
+        return fake;
+      },
+      recorder: {
+        enabled: true,
+        directory: '/tmp/acp-record-test',
+        record: (kind, data) => {
+          events.push({ kind, data });
+        },
+      },
+    });
+    const lm = bridge.createLanguageModel('gemini-4-neon');
+    const res = await lm.doStream({
+      prompt: [{ role: 'user', content: [{ type: 'text', text: 'compare quota handling' }] }],
+      headers: { 'x-opencode-session-id': 'ses-prose-1' },
+    } as any);
+    const parts = await readAllParts(res.stream);
+    expect(parts.find((p) => p.type === 'finish')?.finishReason?.raw).toBe('end_turn');
+    const text = parts
+      .filter((p) => p.type === 'text-delta')
+      .map((p) => p.delta)
+      .join('');
+    expect(text).toContain('RESOURCE_EXHAUSTED');
+    expect(text).toContain('The rest of the answer streams normally.');
+    expect(bridge.getState('ses-prose-1').cooldownUntil).toBeFalsy();
+    expect(events.some((e) => e.kind === 'text.chunk' && e.data?.matched === 'RESOURCE_EXHAUSTED')).toBe(true);
+    expect(events.some((e) => e.kind === 'breaker.skip')).toBe(true);
+    expect(events.some((e) => e.kind === 'breaker.trip')).toBe(false);
+    await bridge.disposeAll();
+  });
+
+  test('a standalone upstream error chunk still trips the quota breaker and halts the turn', async () => {
+    let onUpdateRef: any;
+    const fake: any = {
+      get disposed() {
+        return false;
+      },
+      get isClosed() {
+        return false;
+      },
+      initialize: async () => ({}),
+      authenticate: async () => ({}),
+      newSession: async () => ({ sessionId: 'acp-chunk-error-1' }),
+      resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+      setModel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async () => {},
+      closeSession: async () => {},
+      notifyCancel: () => {},
+      cancel: async () => {},
+      prompt: async (sid: string) => {
+        onUpdateRef?.(sid, {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: 'API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached',
+          },
+        });
+        return { stopReason: 'end_turn' };
+      },
+      dispose: async () => {},
+    };
+    const bridge = new SessionBridgeManager(makeMockCtx(), '/tmp/acp-test-dir', undefined, {
+      createProc: ({ onUpdate }) => {
+        onUpdateRef = onUpdate;
+        return fake;
+      },
+    });
+    const lm = bridge.createLanguageModel('gemini-4-neon');
+    const res = await lm.doStream({
+      prompt: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+      headers: { 'x-opencode-session-id': 'ses-chunk-error-1' },
+    } as any);
+    const parts = await readAllParts(res.stream);
+    expect(parts.find((p) => p.type === 'finish')?.finishReason?.raw).toBe('quota_cooldown');
+    expect(bridge.getState('ses-chunk-error-1').cooldownUntil).toBeGreaterThan(Date.now());
     await bridge.disposeAll();
   });
 
