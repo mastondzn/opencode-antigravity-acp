@@ -158,8 +158,10 @@ describe('native tool normalization', () => {
       kind: 'edit',
       toolName: 'edit',
       filePath: '/repo/src/index.ts',
+      editCount: 1,
       input: {
         filePath: '/repo/src/index.ts',
+        path: '/repo/src/index.ts',
         oldString: 'const a = 1',
         newString: '',
       },
@@ -189,9 +191,180 @@ describe('native tool normalization', () => {
     expect(mergedEdit.toolName).toBe('edit');
     expect(mergedEdit.input).toEqual({
       filePath: '/repo/a.ts',
+      path: '/repo/a.ts',
       oldString: 'old',
       newString: 'new',
       replaceAll: true,
     });
+  });
+
+  test('normalizes update_steps to native todowrite with mapped statuses and OpenCode summary', () => {
+    const call = normalizeNativeToolCall({
+      name: 'update_steps',
+      kind: 'other',
+      title: 'Run update_steps',
+      rawInput: {
+        steps: [
+          { title: 'Inspect plugin API', status: 'done' },
+          { title: 'Implement todo bridge', status: 'in_progress' },
+          { title: 'Sync live plugin', status: 'pending' },
+          { title: 'Old approach', status: 'skipped' },
+          { title: 'Broken attempt', status: 'failed' },
+          { title: '   ', status: 'pending' },
+        ],
+      },
+    });
+    expect(call).toEqual({
+      kind: 'todo',
+      toolName: 'todowrite',
+      input: {
+        todos: [
+          { content: 'Inspect plugin API', status: 'completed' },
+          { content: 'Implement todo bridge', status: 'in_progress' },
+          { content: 'Sync live plugin', status: 'pending' },
+          { content: 'Old approach', status: 'cancelled' },
+          { content: 'Broken attempt', status: 'cancelled' },
+        ],
+      },
+    });
+
+    expect(formatNativeToolResult(call, undefined, { status: 'completed', title: 'Run update_steps' }, false)).toBe(
+      'Todos updated: 1/5 completed, 1 in progress, 1 pending, 2 cancelled. In progress: "Implement todo bridge"',
+    );
+
+    const cleared = normalizeNativeToolCall({
+      name: 'update_steps',
+      rawInput: { steps: [] },
+    });
+    expect(cleared.input).toEqual({ todos: [] });
+    expect(formatNativeToolResult(cleared, undefined, { status: 'completed' }, false)).toBe('Todos cleared');
+  });
+
+  test('merges delayed update_steps input without clobbering existing todos on empty updates', () => {
+    const initial = normalizeNativeToolCall({
+      name: 'update_steps',
+      rawInput: {},
+    });
+    expect(initial).toEqual({
+      kind: 'todo',
+      toolName: 'todowrite',
+      input: {},
+    });
+
+    const populated = mergeNativeToolCall(initial, {
+      rawInput: {
+        steps: [
+          { title: 'Step 1', status: 'in_progress' },
+          { title: 'Step 2', status: 'pending' },
+        ],
+      },
+    });
+    expect(populated.input).toEqual({
+      todos: [
+        { content: 'Step 1', status: 'in_progress' },
+        { content: 'Step 2', status: 'pending' },
+      ],
+    });
+
+    // Terminal update without rawInput preserves previously normalized todos
+    const preserved = mergeNativeToolCall(populated, { rawInput: undefined });
+    expect(preserved.input).toEqual(populated.input);
+  });
+
+  test('normalizes edit_file Edits arrays and multi_replace_file_content into diffable oldString/newString', () => {
+    const singleEditArray = normalizeNativeToolCall({
+      name: 'edit_file',
+      rawInput: {
+        Path: '/repo/src/app.ts',
+        Edits: [{ Target: 'const x = 1;', Replacement: 'const x = 2;' }],
+      },
+    });
+    expect(singleEditArray).toEqual({
+      kind: 'edit',
+      toolName: 'edit',
+      filePath: '/repo/src/app.ts',
+      editCount: 1,
+      input: {
+        filePath: '/repo/src/app.ts',
+        path: '/repo/src/app.ts',
+        oldString: 'const x = 1;',
+        newString: 'const x = 2;',
+      },
+    });
+
+    const multiEdit = normalizeNativeToolCall({
+      name: 'edit_file',
+      rawInput: {
+        Path: '/repo/src/app.ts',
+        Edits: [
+          { Target: 'const a = 1;', Replacement: 'const a = 2;' },
+          { Target: 'const b = 3;', Replacement: 'const b = 4;' },
+        ],
+      },
+    });
+    expect(multiEdit).toEqual({
+      kind: 'edit',
+      toolName: 'edit',
+      filePath: '/repo/src/app.ts',
+      editCount: 2,
+      input: {
+        filePath: '/repo/src/app.ts',
+        path: '/repo/src/app.ts',
+        oldString: 'const a = 1;\n...\nconst b = 3;',
+        newString: 'const a = 2;\n...\nconst b = 4;',
+      },
+    });
+
+    const legacyMulti = normalizeNativeToolCall({
+      name: 'multi_replace_file_content',
+      rawInput: {
+        TargetFile: '/repo/src/legacy.ts',
+        ReplacementChunks: [
+          { TargetContent: 'foo()', ReplacementContent: 'bar()', AllowMultiple: true },
+          { TargetContent: 'baz()', ReplacementContent: 'qux()' },
+        ],
+      },
+    });
+    expect(legacyMulti.toolName).toBe('edit');
+    expect(legacyMulti.input).toEqual({
+      filePath: '/repo/src/legacy.ts',
+      path: '/repo/src/legacy.ts',
+      oldString: 'foo()\n...\nbaz()',
+      newString: 'bar()\n...\nqux()',
+    });
+
+    // Empty rawOutput ({}) + ACP diff content block produces a real unified diff instead of "{}"
+    expect(
+      formatNativeToolResult(
+        multiEdit,
+        {},
+        {
+          status: 'completed',
+          title: 'File src/app.ts',
+          content: [
+            {
+              type: 'diff',
+              path: '/repo/src/app.ts',
+              oldText: 'const a = 1;\n\nconst keep = true;\n\nconst b = 3;\n',
+              newText: 'const a = 2;\n\nconst keep = true;\n\nconst b = 4;\n',
+            },
+          ] as any,
+        },
+        false,
+      ),
+    ).toBe(
+      [
+        '--- /repo/src/app.ts',
+        '+++ /repo/src/app.ts',
+        '@@ -1,5 +1,5 @@',
+        '-const a = 1;',
+        '+const a = 2;',
+        ' ',
+        ' const keep = true;',
+        ' ',
+        '-const b = 3;',
+        '+const b = 4;',
+      ].join('\n'),
+    );
   });
 });

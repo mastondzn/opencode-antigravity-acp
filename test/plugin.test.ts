@@ -375,13 +375,189 @@ describe('SessionBridgeManager native ACP tool results', () => {
     const calls = parts.filter((p) => p.type === 'tool-call');
     expect(calls.map((p) => [p.toolCallId, p.toolName, JSON.parse(p.input)])).toEqual([
       ['w1', 'write', { filePath: '/tmp/acp-test-dir/hello.txt', content: 'hello\n' }],
-      ['e1', 'edit', { filePath: '/tmp/acp-test-dir/hello.txt', oldString: 'hello', newString: 'hi' }],
+      [
+        'e1',
+        'edit',
+        {
+          filePath: '/tmp/acp-test-dir/hello.txt',
+          path: '/tmp/acp-test-dir/hello.txt',
+          oldString: 'hello',
+          newString: 'hi',
+        },
+      ],
     ]);
 
     const results = parts.filter((p) => p.type === 'tool-result');
     expect(results.map((p) => [p.toolCallId, p.toolName, p.result, p.isError])).toEqual([
       ['w1', 'write', 'Wrote file.', false],
       ['e1', 'edit', 'Made 1 replacement.', false],
+    ]);
+  });
+
+  test('renders multi-edit edit_file with Edits array as diffable edit and avoids "{}" on empty rawOutput', async () => {
+    const rawInput = {
+      Path: '/tmp/acp-test-dir/native-tools.ts',
+      Edits: [
+        { Target: 'const a = 1;', Replacement: 'const a = 2;' },
+        { Target: 'const b = 3;', Replacement: 'const b = 4;' },
+      ],
+    };
+    const parts = await streamToolUpdates([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'e-multi',
+        name: 'edit_file',
+        kind: 'edit',
+        title: 'File native-tools.ts',
+        status: 'in_progress',
+        args: rawInput,
+        rawInput,
+      },
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'e-multi',
+        name: 'edit_file',
+        kind: 'edit',
+        title: 'File native-tools.ts',
+        status: 'completed',
+        args: rawInput,
+        rawInput,
+        locations: [{ path: '/tmp/acp-test-dir/native-tools.ts' }],
+        rawOutput: {},
+        content: [
+          { type: 'diff', path: '/tmp/acp-test-dir/native-tools.ts', oldText: 'old\n', newText: 'new\n' },
+        ] as any,
+      },
+    ]);
+
+    const calls = parts.filter((p) => p.type === 'tool-call');
+    expect(calls.map((p) => [p.toolCallId, p.toolName, JSON.parse(p.input)])).toEqual([
+      [
+        'e-multi',
+        'edit',
+        {
+          filePath: '/tmp/acp-test-dir/native-tools.ts',
+          path: '/tmp/acp-test-dir/native-tools.ts',
+          oldString: 'const a = 1;\n...\nconst b = 3;',
+          newString: 'const a = 2;\n...\nconst b = 4;',
+        },
+      ],
+    ]);
+
+    const results = parts.filter((p) => p.type === 'tool-result');
+    expect(results.map((p) => [p.toolCallId, p.toolName, p.result, p.isError])).toEqual([
+      [
+        'e-multi',
+        'edit',
+        [
+          '--- /tmp/acp-test-dir/native-tools.ts',
+          '+++ /tmp/acp-test-dir/native-tools.ts',
+          '@@ -1,1 +1,1 @@',
+          '-old',
+          '+new',
+        ].join('\n'),
+        false,
+      ],
+    ]);
+  });
+
+  test('renders update_steps calls as native OpenCode todowrite parts across progress updates', async () => {
+    const step1Input = {
+      steps: [
+        { status: 'in_progress', title: 'Inspect plugin API and tests' },
+        { status: 'pending', title: 'Bridge update_steps to todowrite' },
+      ],
+    };
+    const step2Input = {
+      steps: [
+        { status: 'done', title: 'Inspect plugin API and tests' },
+        { status: 'in_progress', title: 'Bridge update_steps to todowrite' },
+      ],
+    };
+
+    const parts = await streamToolUpdates([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'todo1',
+        name: 'update_steps',
+        kind: 'other',
+        title: 'Run update_steps',
+        status: 'in_progress',
+        args: step1Input,
+        rawInput: step1Input,
+      },
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'todo1',
+        name: 'update_steps',
+        kind: 'other',
+        title: 'Run update_steps',
+        status: 'completed',
+        args: step1Input,
+        rawInput: step1Input,
+      },
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'todo2',
+        name: 'update_steps',
+        kind: 'other',
+        title: 'Run update_steps',
+        status: 'in_progress',
+        args: step2Input,
+        rawInput: step2Input,
+      },
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'todo2',
+        name: 'update_steps',
+        kind: 'other',
+        title: 'Run update_steps',
+        status: 'completed',
+        args: step2Input,
+        rawInput: step2Input,
+      },
+    ]);
+
+    const calls = parts.filter((p) => p.type === 'tool-call');
+    expect(calls.map((p) => [p.toolCallId, p.toolName, p.providerExecuted, JSON.parse(p.input)])).toEqual([
+      [
+        'todo1',
+        'todowrite',
+        true,
+        {
+          todos: [
+            { content: 'Inspect plugin API and tests', status: 'in_progress' },
+            { content: 'Bridge update_steps to todowrite', status: 'pending' },
+          ],
+        },
+      ],
+      [
+        'todo2',
+        'todowrite',
+        true,
+        {
+          todos: [
+            { content: 'Inspect plugin API and tests', status: 'completed' },
+            { content: 'Bridge update_steps to todowrite', status: 'in_progress' },
+          ],
+        },
+      ],
+    ]);
+
+    const results = parts.filter((p) => p.type === 'tool-result');
+    expect(results.map((p) => [p.toolCallId, p.toolName, p.result, p.isError])).toEqual([
+      [
+        'todo1',
+        'todowrite',
+        'Todos updated: 0/2 completed, 1 in progress, 1 pending. In progress: "Inspect plugin API and tests"',
+        false,
+      ],
+      [
+        'todo2',
+        'todowrite',
+        'Todos updated: 1/2 completed, 1 in progress. In progress: "Bridge update_steps to todowrite"',
+        false,
+      ],
     ]);
   });
 });
@@ -3816,7 +3992,9 @@ describe('SSH env stripping, supportsEffortUpdates, and agy acp --login', () => 
       },
     });
 
-    fake.stdout.write('Open this URL:\nhttps://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=123\nPaste code: ');
+    fake.stdout.write(
+      'Open this URL:\nhttps://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=123\nPaste code: ',
+    );
     const handle = await handlePromise;
 
     expect(capturedArgs).toEqual(['acp', '--login']);

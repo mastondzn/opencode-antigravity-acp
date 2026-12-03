@@ -1,20 +1,30 @@
+import { formatPatch, structuredPatch } from 'diff';
 import type { AcpSessionUpdate } from './acp-client.js';
 
-export type NativeToolKind = 'read' | 'write' | 'edit' | 'bash' | 'other';
+export type NativeToolKind = 'read' | 'write' | 'edit' | 'bash' | 'todo' | 'other';
+
+export type NormalizedTodoStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled';
+
+export interface NormalizedTodoItem {
+  readonly content: string;
+  readonly status: NormalizedTodoStatus;
+}
 
 export interface NormalizedNativeToolCall {
   readonly kind: NativeToolKind;
   readonly toolName: string;
   readonly input: Record<string, unknown>;
   readonly filePath?: string;
+  readonly editCount?: number;
   readonly command?: string;
   readonly description?: string;
 }
 
 const READ_TOOL_NAMES = new Set(['read_file', 'view_file', 'read']);
 const WRITE_TOOL_NAMES = new Set(['write_file', 'write_to_file', 'write']);
-const EDIT_TOOL_NAMES = new Set(['edit_file', 'replace_file_content', 'edit']);
+const EDIT_TOOL_NAMES = new Set(['edit_file', 'replace_file_content', 'multi_replace_file_content', 'edit']);
 const SHELL_TOOL_NAMES = new Set(['run_command', 'bash', 'shell']);
+const TODO_TOOL_NAMES = new Set(['update_steps', 'todowrite']);
 const GENERIC_SHELL_TITLES = new Set(['run_command', 'bash', 'shell', 'execute', 'tool']);
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -93,6 +103,36 @@ function cleanBashOutput(text: string, exitCode?: number): string {
   return '';
 }
 
+function extractDiffBlock(
+  update?: Pick<AcpSessionUpdate, 'content'>,
+): { path?: string; oldText: string; newText: string } | undefined {
+  if (!Array.isArray(update?.content)) return undefined;
+  for (const block of update.content as any[]) {
+    if (block?.type === 'diff' && typeof block.oldText === 'string' && typeof block.newText === 'string') {
+      return {
+        path: firstNonEmptyString(block.path),
+        oldText: block.oldText,
+        newText: block.newText,
+      };
+    }
+  }
+  return undefined;
+}
+
+function formatUnifiedDiff(filePath: string | undefined, oldText: string, newText: string): string | undefined {
+  const normalizedOld = oldText.replace(/\r\n/g, '\n');
+  const normalizedNew = newText.replace(/\r\n/g, '\n');
+  if (normalizedOld === normalizedNew) return undefined;
+
+  const label = filePath ?? 'file';
+  const patch = structuredPatch(label, label, normalizedOld, normalizedNew, undefined, undefined, { context: 3 });
+  if (patch.hunks.length === 0) return undefined;
+
+  return formatPatch(patch)
+    .replace(/^Index:[^\n]*\n=+\n/, '')
+    .replace(/\n+$/, '');
+}
+
 function extractOutputText(rawOutput: unknown, update?: Pick<AcpSessionUpdate, 'content'>): string | undefined {
   if (typeof rawOutput === 'string') return rawOutput;
   const rec = asRecord(rawOutput);
@@ -103,6 +143,9 @@ function extractOutputText(rawOutput: unknown, update?: Pick<AcpSessionUpdate, '
     const stderr = typeof rec.stderr === 'string' ? rec.stderr : undefined;
     if (stdout !== undefined || stderr !== undefined) {
       return [stdout, stderr].filter((part): part is string => Boolean(part)).join('\n');
+    }
+    if (Object.keys(rec).length === 0) {
+      rawOutput = undefined;
     }
   }
   if (rawOutput !== undefined) {
@@ -115,6 +158,7 @@ function extractOutputText(rawOutput: unknown, update?: Pick<AcpSessionUpdate, '
   if (Array.isArray(update?.content)) {
     const texts: string[] = [];
     for (const block of update.content as any[]) {
+      if (block?.type === 'diff') continue;
       if (block?.type === 'text' && typeof block.text === 'string') texts.push(block.text);
       else if (block?.content?.type === 'text' && typeof block.content.text === 'string') {
         texts.push(block.content.text);
@@ -178,7 +222,9 @@ function classifyNativeTool(name?: string, kind?: string, rawInput?: unknown): N
         'Replacement' in rec ||
         'ReplacementContent' in rec ||
         'newString' in rec ||
-        'new_string' in rec);
+        'new_string' in rec ||
+        'Edits' in rec ||
+        'ReplacementChunks' in rec);
     const hasWriteContent = rec && ('Content' in rec || 'CodeContent' in rec || 'content' in rec);
     if (hasWriteContent && !hasEditFields) return 'write';
     return 'edit';
@@ -189,6 +235,9 @@ function classifyNativeTool(name?: string, kind?: string, rawInput?: unknown): N
     (lowerName === 'execute' && lowerKind === 'execute')
   ) {
     return 'bash';
+  }
+  if (TODO_TOOL_NAMES.has(lowerName)) {
+    return 'todo';
   }
   return 'other';
 }
@@ -260,25 +309,69 @@ function normalizeEditInput(
 ): {
   input: Record<string, unknown>;
   filePath?: string;
+  editCount?: number;
 } {
   const rec = asRecord(rawInput);
   const filePath = extractFilePath(rawInput, locations);
-  const oldString = firstString(rec?.Target, rec?.TargetContent, rec?.oldString, rec?.old_string, rec?.oldText);
-  const newString = firstString(
-    rec?.Replacement,
-    rec?.ReplacementContent,
-    rec?.newString,
-    rec?.new_string,
-    rec?.newText,
-  );
-  const replaceAll = firstBoolean(rec?.replaceAll, rec?.replace_all, rec?.AllowMultiple);
+  let oldString = firstString(rec?.Target, rec?.TargetContent, rec?.oldString, rec?.old_string, rec?.oldText);
+  let newString = firstString(rec?.Replacement, rec?.ReplacementContent, rec?.newString, rec?.new_string, rec?.newText);
+  let replaceAll = firstBoolean(rec?.replaceAll, rec?.replace_all, rec?.AllowMultiple);
+  let editCount: number | undefined = oldString !== undefined || newString !== undefined ? 1 : undefined;
+
+  if (oldString === undefined && newString === undefined) {
+    const rawEdits = Array.isArray(rec?.Edits)
+      ? rec.Edits
+      : Array.isArray(rec?.ReplacementChunks)
+        ? rec.ReplacementChunks
+        : undefined;
+    if (rawEdits) {
+      const pairs: Array<{ oldChunk: string; newChunk: string; replaceAll?: boolean }> = [];
+      for (const item of rawEdits) {
+        const entry = asRecord(item);
+        if (!entry) continue;
+        const oldChunk = firstString(
+          entry.Target,
+          entry.TargetContent,
+          entry.oldString,
+          entry.old_string,
+          entry.oldText,
+        );
+        const newChunk = firstString(
+          entry.Replacement,
+          entry.ReplacementContent,
+          entry.newString,
+          entry.new_string,
+          entry.newText,
+        );
+        if (oldChunk === undefined && newChunk === undefined) continue;
+        pairs.push({
+          oldChunk: oldChunk ?? '',
+          newChunk: newChunk ?? '',
+          replaceAll: firstBoolean(entry.replaceAll, entry.replace_all, entry.AllowMultiple),
+        });
+      }
+      if (pairs.length === 1) {
+        oldString = pairs[0]!.oldChunk;
+        newString = pairs[0]!.newChunk;
+        replaceAll = pairs[0]!.replaceAll ?? replaceAll;
+        editCount = 1;
+      } else if (pairs.length > 1) {
+        oldString = pairs.map((p) => p.oldChunk).join('\n...\n');
+        newString = pairs.map((p) => p.newChunk).join('\n...\n');
+        editCount = pairs.length;
+      }
+    }
+  }
 
   const input: Record<string, unknown> = {};
-  if (filePath) input.filePath = filePath;
+  if (filePath) {
+    input.filePath = filePath;
+    input.path = filePath;
+  }
   if (oldString !== undefined) input.oldString = oldString;
   if (newString !== undefined) input.newString = newString;
   if (replaceAll !== undefined) input.replaceAll = replaceAll;
-  return { input, filePath };
+  return { input, filePath, editCount };
 }
 
 function normalizeBashInput(
@@ -304,10 +397,54 @@ function normalizeBashInput(
   return { input, command, description };
 }
 
+function normalizeTodoStatus(value: unknown): NormalizedTodoStatus {
+  const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (normalized === 'done' || normalized === 'completed') return 'completed';
+  if (normalized === 'in_progress' || normalized === 'in-progress' || normalized === 'running') return 'in_progress';
+  if (normalized === 'skipped' || normalized === 'failed' || normalized === 'cancelled' || normalized === 'canceled') {
+    return 'cancelled';
+  }
+  return 'pending';
+}
+
+function normalizeTodoInput(rawInput: unknown): { input: Record<string, unknown> } {
+  const rec = asRecord(rawInput);
+  const rawItems = Array.isArray(rec?.steps) ? rec.steps : Array.isArray(rec?.todos) ? rec.todos : undefined;
+  if (!rawItems) return { input: {} };
+
+  const todos: NormalizedTodoItem[] = [];
+  for (const item of rawItems) {
+    const entry = asRecord(item);
+    if (!entry) continue;
+    const content = firstNonEmptyString(entry.title, entry.content);
+    if (!content) continue;
+    todos.push({
+      content,
+      status: normalizeTodoStatus(entry.status),
+    });
+  }
+  return { input: { todos } };
+}
+
+function summarizeTodos(todos: readonly NormalizedTodoItem[]): string {
+  if (todos.length === 0) return 'Todos cleared';
+  const count = (status: NormalizedTodoStatus) => todos.filter((todo) => todo.status === status).length;
+  const counts = [
+    `${count('completed')}/${todos.length} completed`,
+    ...(['in_progress', 'pending', 'cancelled'] as const).flatMap((status) => {
+      const n = count(status);
+      return n > 0 ? [`${n} ${status.replace('_', ' ')}`] : [];
+    }),
+  ].join(', ');
+  const active = todos.filter((todo) => todo.status === 'in_progress').map((todo) => JSON.stringify(todo.content));
+  return `Todos updated: ${counts}${active.length ? `. In progress: ${active.join(', ')}` : ''}`;
+}
+
 /**
  * Maps an Antigravity ACP native tool call into OpenCode's native tool name
- * and input shape so `read_file`, `write_file`, `edit_file`, and `run_command`
- * render identically to OpenCode's built-in `read`, `write`, `edit`, and `bash` tools.
+ * and input shape so `read_file`, `write_file`, `edit_file`, `run_command`,
+ * and `update_steps` render identically to OpenCode's built-in `read`, `write`,
+ * `edit`, `bash`, and `todowrite` tools.
  */
 export function normalizeNativeToolCall(params: {
   readonly name?: string;
@@ -337,12 +474,13 @@ export function normalizeNativeToolCall(params: {
     };
   }
   if (classified === 'edit') {
-    const { input, filePath } = normalizeEditInput(params.rawInput, params.locations);
+    const { input, filePath, editCount } = normalizeEditInput(params.rawInput, params.locations);
     return {
       kind: 'edit',
       toolName: 'edit',
       input,
       filePath,
+      ...(editCount !== undefined ? { editCount } : {}),
     };
   }
   if (classified === 'bash') {
@@ -353,6 +491,14 @@ export function normalizeNativeToolCall(params: {
       input,
       command,
       description,
+    };
+  }
+  if (classified === 'todo') {
+    const { input } = normalizeTodoInput(params.rawInput);
+    return {
+      kind: 'todo',
+      toolName: 'todowrite',
+      input,
     };
   }
 
@@ -367,7 +513,7 @@ export function normalizeNativeToolCall(params: {
 
 /**
  * Merges newly arrived fields from a `tool_call_update` into a previously
- * normalized `read`, `write`, `edit`, or `bash` call, without changing its
+ * normalized `read`, `write`, `edit`, `bash`, or `todo` call, without changing its
  * announced `toolName`.
  */
 export function mergeNativeToolCall(
@@ -396,10 +542,12 @@ export function mergeNativeToolCall(
   }
   if (prev.kind === 'edit') {
     const next = normalizeEditInput(update.rawInput, update.locations);
+    const editCount = next.editCount ?? prev.editCount;
     return {
       ...prev,
       input: { ...prev.input, ...next.input },
       filePath: next.filePath ?? prev.filePath,
+      ...(editCount !== undefined ? { editCount } : {}),
     };
   }
   if (prev.kind === 'bash') {
@@ -411,11 +559,18 @@ export function mergeNativeToolCall(
       description: next.description ?? prev.description,
     };
   }
+  if (prev.kind === 'todo') {
+    const next = normalizeTodoInput(update.rawInput);
+    return {
+      ...prev,
+      input: { ...prev.input, ...next.input },
+    };
+  }
   return prev;
 }
 
 /**
- * Formats a completed `read`, `write`, `edit`, or `bash` tool result as a plain string.
+ * Formats a completed `read`, `write`, `edit`, `bash`, or `todo` tool result as a plain string.
  *
  * In OpenCode 2.x, provider-executed `tool-result` payloads are stored
  * verbatim via `ToolOutput.fromResultValue` rather than unpacked from a
@@ -448,13 +603,44 @@ export function formatNativeToolResult(
     return outputText ?? '';
   }
 
-  if (call.kind === 'write' || call.kind === 'edit') {
-    return outputText !== undefined ? stripTimestampHeader(outputText) : '';
+  if (call.kind === 'write') {
+    if (outputText !== undefined) return stripTimestampHeader(outputText);
+    return call.filePath ? `Wrote ${call.filePath}` : '';
+  }
+
+  if (call.kind === 'edit') {
+    if (outputText !== undefined) return stripTimestampHeader(outputText);
+    const diffBlock = extractDiffBlock(update);
+    const diffPath = diffBlock?.path ?? call.filePath;
+    if (diffBlock) {
+      const unified = formatUnifiedDiff(diffPath, diffBlock.oldText, diffBlock.newText);
+      if (unified) return unified;
+    }
+    const oldStr = typeof call.input.oldString === 'string' ? call.input.oldString : undefined;
+    const newStr = typeof call.input.newString === 'string' ? call.input.newString : undefined;
+    if (oldStr !== undefined && newStr !== undefined) {
+      const unified = formatUnifiedDiff(diffPath, oldStr, newStr);
+      if (unified) return unified;
+    }
+    if (call.filePath) {
+      return call.editCount && call.editCount > 1
+        ? `Edited ${call.filePath} (${call.editCount} edits)`
+        : `Edited ${call.filePath}`;
+    }
+    return 'Edit applied successfully.';
   }
 
   if (call.kind === 'bash') {
     if (outputText === undefined) return '';
     return cleanBashOutput(outputText, extractExitCode(rawOutput, outputText));
+  }
+
+  if (call.kind === 'todo') {
+    const todos = call.input.todos;
+    if (Array.isArray(todos)) {
+      return summarizeTodos(todos as readonly NormalizedTodoItem[]);
+    }
+    return outputText !== undefined ? stripTimestampHeader(outputText) : '';
   }
 
   if (rawOutput !== undefined) return rawOutput;
