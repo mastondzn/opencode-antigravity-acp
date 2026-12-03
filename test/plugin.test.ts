@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { Effect } from 'effect';
 import {
   AgyNotFoundError,
@@ -12,8 +14,10 @@ import {
   resolveAcpAuthMethod,
   resolveAcpModelTarget,
   resolveAgyBinary,
+  startAgyLogin,
   type AcpDiscoveredModel,
   type AcpSessionUpdate,
+  type AgyLoginProcessLike,
 } from '../src/acp-client.js';
 import {
   API_ERROR_ABORT_PATTERN,
@@ -3682,5 +3686,185 @@ describe('OpenCode compaction disabled for Antigravity ACP', () => {
     expect(finish?.finishReason).toEqual({ unified: 'stop', raw: 'compaction_disabled' });
     expect(finish?.providerMetadata?.['antigravity-acp']?.localStatus).toBe(true);
     await bridge.disposeAll();
+  });
+});
+
+describe('SSH env stripping, supportsEffortUpdates, and agy acp --login', () => {
+  test('buildAgySpawnEnv strips SSH_CONNECTION, SSH_CLIENT, and SSH_TTY across auth modes', () => {
+    const src = {
+      PATH: '/usr/bin',
+      SSH_CONNECTION: '1.2.3.4 12345 5.6.7.8 22',
+      SSH_CLIENT: '1.2.3.4 12345 22',
+      SSH_TTY: '/dev/pts/0',
+      GEMINI_API_KEY: 'AIza-keep-for-key-mode',
+    };
+    const keyEnv = buildAgySpawnEnv(src, 'linux');
+    expect(keyEnv.SSH_CONNECTION).toBeUndefined();
+    expect(keyEnv.SSH_CLIENT).toBeUndefined();
+    expect(keyEnv.SSH_TTY).toBeUndefined();
+    expect(keyEnv.GEMINI_API_KEY).toBe('AIza-keep-for-key-mode');
+    expect(keyEnv.PATH).toBe('/usr/bin');
+
+    const winEnv = buildAgySpawnEnv(
+      { ssh_connection: '1 2 3 4', Ssh_Client: '1 2 3', ssh_tty: '/dev/tty', KEEP: '1' },
+      'win32',
+    );
+    expect(winEnv.ssh_connection).toBeUndefined();
+    expect(winEnv.Ssh_Client).toBeUndefined();
+    expect(winEnv.ssh_tty).toBeUndefined();
+    expect(winEnv.KEEP).toBe('1');
+  });
+
+  test('buildModelEntries sets compatibility.supportsEffortUpdates only when variants exist', () => {
+    const models: readonly AcpDiscoveredModel[] = [
+      {
+        id: 'gemini-4-neon',
+        name: 'Gemini 4 Neon',
+        variants: [{ id: 'low', acpModelId: 'gemini-4-neon', thoughtLevel: 'low' }],
+        defaultAcpModelId: 'gemini-4-neon',
+      },
+      {
+        id: 'orchestrator',
+        name: 'Orchestrator',
+        variants: [],
+        defaultAcpModelId: 'orchestrator',
+      },
+    ];
+    const entries = buildModelEntries(models, 'gen-effort');
+    expect(entries[0]!.compatibility).toEqual({ supportsEffortUpdates: true });
+    expect(entries[1]!.compatibility).toBeUndefined();
+  });
+
+  function createFakeLoginProc(): {
+    proc: AgyLoginProcessLike;
+    stdinChunks: string[];
+    stdout: PassThrough;
+    stderr: PassThrough;
+    emitter: EventEmitter;
+    setExited: (code: number | null, signal?: NodeJS.Signals | null) => void;
+    wasKilled: () => boolean;
+  } {
+    const emitter = new EventEmitter();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    const stdinChunks: string[] = [];
+    stdin.on('data', (c: Buffer) => stdinChunks.push(c.toString('utf8')));
+
+    let exitCode: number | null = null;
+    let signalCode: NodeJS.Signals | null = null;
+    let killed = false;
+
+    const proc: AgyLoginProcessLike = {
+      stdin,
+      stdout,
+      stderr,
+      get exitCode() {
+        return exitCode;
+      },
+      get signalCode() {
+        return signalCode;
+      },
+      get killed() {
+        return killed;
+      },
+      kill() {
+        killed = true;
+        return true;
+      },
+      once(event: string, listener: (...args: any[]) => void) {
+        emitter.once(event, listener);
+        return proc;
+      },
+      off(event: string, listener: (...args: any[]) => void) {
+        emitter.off(event, listener);
+        return proc;
+      },
+    };
+
+    return {
+      proc,
+      stdinChunks,
+      stdout,
+      stderr,
+      emitter,
+      setExited(code, signal = null) {
+        exitCode = code;
+        signalCode = signal;
+        emitter.emit('exit', code, signal);
+      },
+      wasKilled: () => killed,
+    };
+  }
+
+  test('startAgyLogin extracts OAuth URL, scrubs env, submits code, and resolves on exit 0', async () => {
+    const fake = createFakeLoginProc();
+    let capturedArgs: readonly string[] = [];
+    let capturedEnv: Record<string, string | undefined> = {};
+
+    const handlePromise = startAgyLogin({
+      binaryPath: '/usr/local/bin/agy',
+      env: {
+        PATH: '/usr/bin',
+        GEMINI_API_KEY: 'stray-key',
+        SSH_CONNECTION: '1 2 3 4',
+      },
+      spawnFn: (_cmd, args, opts) => {
+        capturedArgs = args;
+        capturedEnv = opts.env;
+        return fake.proc;
+      },
+    });
+
+    fake.stdout.write('Open this URL:\nhttps://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=123\nPaste code: ');
+    const handle = await handlePromise;
+
+    expect(capturedArgs).toEqual(['acp', '--login']);
+    expect(capturedEnv.GEMINI_API_KEY).toBeUndefined();
+    expect(capturedEnv.SSH_CONNECTION).toBeUndefined();
+    expect(handle.url).toBe('https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=123');
+
+    const submitPromise = handle.submit('  auth-code-xyz  ');
+    fake.setExited(0);
+    await submitPromise;
+    expect(fake.stdinChunks.join('')).toBe('auth-code-xyz\n');
+  });
+
+  test('startAgyLogin rejects on empty code, non-zero exit, ENOENT, and kills on cancel', async () => {
+    // 1. ENOENT -> AgyNotFoundError
+    const fakeEnoent = createFakeLoginProc();
+    const enoentPromise = startAgyLogin({
+      binaryPath: '/missing/agy',
+      spawnFn: () => fakeEnoent.proc,
+    });
+    const enoentErr = Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
+    fakeEnoent.emitter.emit('error', enoentErr);
+    await expect(enoentPromise).rejects.toBeInstanceOf(AgyNotFoundError);
+
+    // 2. Empty code & non-zero exit
+    const fakeFail = createFakeLoginProc();
+    const failPromise = startAgyLogin({
+      binaryPath: '/usr/local/bin/agy',
+      spawnFn: () => fakeFail.proc,
+    });
+    fakeFail.stderr.write('https://accounts.google.com/o/oauth2/v2/auth?x=1\n');
+    const handleFail = await failPromise;
+    await expect(handleFail.submit('   ')).rejects.toThrow(/cannot be empty/i);
+
+    const badSubmit = handleFail.submit('bad-code');
+    fakeFail.stderr.write('invalid_grant');
+    fakeFail.setExited(1);
+    await expect(badSubmit).rejects.toThrow(/invalid_grant/);
+
+    // 3. cancel() kills the spawned login process
+    const fakeCancel = createFakeLoginProc();
+    const cancelPromise = startAgyLogin({
+      binaryPath: '/usr/local/bin/agy',
+      spawnFn: () => fakeCancel.proc,
+    });
+    fakeCancel.stdout.write('https://accounts.google.com/o/oauth2/v2/auth?cancel=1\n');
+    const handleCancel = await cancelPromise;
+    handleCancel.cancel();
+    expect(fakeCancel.wasKilled()).toBe(true);
   });
 });

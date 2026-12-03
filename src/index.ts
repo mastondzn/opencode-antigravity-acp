@@ -1,6 +1,6 @@
 import { Plugin } from '@opencode/plugin/effect';
 import { Effect, Stream } from 'effect';
-import type { AcpDiscoveredModel } from './acp-client.js';
+import { startAgyLogin, type AcpDiscoveredModel, type AgyLoginHandle } from './acp-client.js';
 import { ACP_PROVIDER_ID, sanitizeForAcpModel, sanitizeForNonAcpModel } from './history-sanitizer.js';
 import { AcpRpc } from './rpc.js';
 import { COMPACTION_DISABLED_SUMMARY, SessionBridgeManager } from './session-bridge.js';
@@ -28,6 +28,7 @@ export function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeG
       input: ['text', 'image'],
       output: ['text'],
     },
+    ...(m.variants.length > 0 ? { compatibility: { supportsEffortUpdates: true } } : {}),
     variants: m.variants.map((v) => ({ id: v.id })),
     time: { released: 0 },
     cost: [],
@@ -69,7 +70,17 @@ export default Plugin.define({
         },
       });
 
-      yield* Effect.addFinalizer(() => Effect.promise(() => bridge.disposeAll()));
+      const activeLogins = new Set<AgyLoginHandle>();
+
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          for (const login of activeLogins) {
+            login.cancel();
+          }
+          activeLogins.clear();
+          await bridge.disposeAll();
+        }),
+      );
 
       const cacheStatus = yield* Effect.promise(() => bridge.loadCachedModels());
 
@@ -85,6 +96,56 @@ export default Plugin.define({
             package: 'aisdk:antigravity-acp',
           } as any,
           models: buildModelEntries(bridge.getModels(), bridgeGeneration) as any,
+        });
+      });
+
+      yield* ctx.integration.transform((editor) => {
+        editor.method.update({
+          integrationID: ACP_PROVIDER_ID,
+          method: {
+            id: 'agy-login',
+            type: 'oauth',
+            label: 'Sign in with Google (agy acp --login)',
+          },
+          authorize: () =>
+            Effect.tryPromise({
+              try: async () => {
+                const login = await startAgyLogin();
+                activeLogins.add(login);
+                return {
+                  url: login.url,
+                  instructions:
+                    'Open the link in your browser, sign in with Google, and paste the authorization code or callback URL here.',
+                  mode: 'code' as const,
+                  callback: (code: string) =>
+                    Effect.tryPromise({
+                      try: async () => {
+                        try {
+                          await login.submit(code);
+                        } finally {
+                          activeLogins.delete(login);
+                        }
+                        void bridge.refreshModelsInBackground().catch(() => {});
+                        return {
+                          type: 'oauth' as const,
+                          methodID: 'agy-login' as any,
+                          refresh: 'managed-by-agy-acp',
+                          access: 'managed-by-agy-acp',
+                          expires: Date.now() + 365 * 24 * 3600 * 1000,
+                        };
+                      },
+                      catch: (err) => err,
+                    }),
+                };
+              },
+              catch: (err) => err,
+            }),
+          refresh: (cred) =>
+            Effect.succeed({
+              ...cred,
+              expires: Date.now() + 365 * 24 * 3600 * 1000,
+            }),
+          label: () => 'Antigravity (ACP)',
         });
       });
 

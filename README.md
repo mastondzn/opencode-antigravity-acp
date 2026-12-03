@@ -52,7 +52,8 @@ This plugin follows the same official-harness architecture used by tools like **
 - **Native Antigravity subagents look and open like OpenCode subagents:** `agy`'s own `invoke_subagent` / `swarm` launches become provider-executed OpenCode `subagent` parts linked to a real child session. The child transcript (`transcript.jsonl`, including thinking, tool calls/results and the closing reply) is replayed into that session, so clicking the card shows what actually happened instead of an opaque `acp_invoke_subagent` tool. The child conversation is correlated from `$GEMINI_HOME/<app-data>/brain/<session>/…` using the parent ACP session id; the parent's duplicate `<background-result>` notice is answered locally without a second `agy` turn.
 - **Accurate token & context usage reporting:** tracks live `usage_update` context size and per-turn token usage (preserving usage on interrupts and isolating turns cleanly).
 - **Robust process & session lifecycle:** process-group teardown, stdio guards, prompt deadlines and `AbortSignal` cancellation, plus session-scoped cleanup when OpenCode sessions are deleted.
-- **Explicit ACP `authenticate()` + oauth env scrub:** after `initialize`, the bridge calls official `authenticate` (`oauth-personal` by default, `gemini-api-key` when `GEMINI_API_KEY` is set, or `ANTIGRAVITY_ACP_AUTH_METHOD` override), ignoring benign already-authenticated errors. When spawning `agy acp` for `oauth-personal`, ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide with the personal login (kept for `gemini-api-key` / `agent-platform`).
+- **In-OpenCode Google sign-in (`agy acp --login`):** sign in directly from OpenCode via `opencode auth login antigravity-acp` or `/connect` → **Antigravity (ACP)** without leaving the app — drives only Google's official `agy acp --login` flow and never extracts or stores OAuth tokens.
+- **Explicit ACP `authenticate()` + env scrub:** after `initialize`, the bridge calls official `authenticate` (`oauth-personal` by default, `gemini-api-key` when `GEMINI_API_KEY` is set, or `ANTIGRAVITY_ACP_AUTH_METHOD` override), ignoring benign already-authenticated errors. Ambient `SSH_CONNECTION` / `SSH_CLIENT` / `SSH_TTY` are stripped so remote sessions don't alter `agy`'s TTY/browser behavior, and when spawning `agy acp` for `oauth-personal`, ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide with the personal login (kept for `gemini-api-key` / `agent-platform`).
 - **Dynamic Live Model & Reasoning Effort Discovery:** Queries `agy acp` (`session/new` `configOptions` + `models.availableModels`), caches the catalog in OpenCode plugin storage (6h TTL, deduplicated across open workspaces), and exposes all models with their individual reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) without family-collapsing in OpenCode Desktop (`/agy-reload` busts stale language-model caches on reload).
 - **Per-model thinking-level discovery:** `discoverAcpModels` probes models without `<base>-<level>` ids individually via `session/set_config_option("model", ...)` and only exposes `thought_level` variants when `agy acp` actually advertises `thought_level` for that specific model (models like Orchestrator that drop `thought_level` and reject it with ACP `-32602` expose no fake thinking-level selector). When a model does advertise per-model `thought_level` choices, the bridge applies them via `session/set_model` followed by `session/set_config_option("thought_level", ...)`, logging a warning if upstream rejects the value.
 - **Zero Impact on Normal OpenCode Usage:** `McpRelayServer` (only used for Code Mode) and `agy acp` processes start lazily only when an `antigravity-acp/*` model is invoked. Normal OpenCode providers keep full Code Mode and prompt/response paths untouched.
@@ -81,7 +82,7 @@ This plugin follows the same official-harness architecture used by tools like **
 ## Prerequisites
 
 1. **OpenCode** `>= 2.3.2`
-2. **Antigravity CLI (`agy`)** installed and signed in (`agy --version` should work)
+2. **Antigravity CLI (`agy`)** installed (`agy --version` should work) — sign in either via `agy` beforehand or directly inside OpenCode via `/connect` / `opencode auth login antigravity-acp`
    - If OpenCode Desktop launches from a GUI menu without `~/.local/bin` or `/opt/homebrew/bin` in `PATH`, the plugin automatically probes common install paths and also supports setting `AGY_BIN=/path/to/agy`.
 
 ---
@@ -107,6 +108,27 @@ opencode service restart
 ```
 
 After restarting the OpenCode service, press `Ctrl+R` in OpenCode Desktop (if already open) and select any model under **Antigravity (ACP)** in the model picker.
+
+---
+
+## Authentication (In-OpenCode Google Login)
+
+If you are already signed in to `agy` locally, no extra login step is needed. Otherwise, you can sign in directly from OpenCode:
+
+```bash
+opencode auth login antigravity-acp
+```
+
+Or run `/connect` → **Antigravity (ACP)** → **Sign in with Google (`agy acp --login`)** inside OpenCode Desktop / TUI, open the Google sign-in link in your browser, and paste the authorization code or callback URL back into OpenCode. Once sign-in completes, the plugin automatically refreshes the live model catalog in the background.
+
+### Why this login flow complies with Google's Terms of Service
+
+Unlike OAuth-extractor or proxy plugins, this integration **does not implement a custom OAuth client and never touches your Google credentials**:
+
+- It spawns only Google's official local `agy acp --login` binary — the exact same sign-in flow as running `agy acp --login` in your terminal.
+- It reads only the official `https://accounts.google.com/...` URL printed by `agy`, displays it in OpenCode, and forwards the code/callback URL you paste straight to `agy`'s stdin.
+- `agy` itself completes the OAuth exchange and stores/refreshes credentials in its own profile. The plugin never reads, extracts, caches, or transmits any OAuth access or refresh token — OpenCode only records an inert `managed-by-agy-acp` placeholder so the connection shows as signed in.
+- Every subsequent model turn still runs strictly through the official local `agy acp` stdio protocol with no spoofed headers or private HTTP endpoints.
 
 ---
 

@@ -471,12 +471,32 @@ export interface AcpAuthenticateParams {
 }
 
 const OAUTH_COLLIDING_ENV_KEYS = ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS'] as const;
+const SSH_ENV_KEYS = ['SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY'] as const;
+
+function deleteEnvKeys(
+  env: Record<string, string | undefined>,
+  keys: readonly string[],
+  platform: NodeJS.Platform,
+): void {
+  if (platform === 'win32') {
+    const doomed = new Set(keys.map((k) => k.toLowerCase()));
+    for (const key of Object.keys(env)) {
+      if (doomed.has(key.toLowerCase())) delete env[key];
+    }
+  } else {
+    for (const key of keys) {
+      delete env[key];
+    }
+  }
+}
 
 /**
  * Builds the child-process env for spawning `agy acp`.
+ * Always strips ambient `SSH_CONNECTION` / `SSH_CLIENT` / `SSH_TTY` so remote
+ * sessions don't alter `agy`'s TTY/browser behavior.
  * When the effective auth method is an OAuth browser flow (`oauth-personal`
  * or `oauth-business`), ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` /
- * `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide
+ * `GOOGLE_APPLICATION_CREDENTIALS` are also scrubbed so stray keys never collide
  * with the OAuth login. Kept when `gemini-api-key` or `agent-platform` is selected.
  * On Windows the match is case-insensitive (env vars are case-insensitive
  * there); exact match everywhere else.
@@ -486,18 +506,10 @@ export function buildAgySpawnEnv(
   platform: NodeJS.Platform = process.platform,
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...source };
+  deleteEnvKeys(env, SSH_ENV_KEYS, platform);
   const method = resolveAcpAuthMethod(source);
   if (method === 'oauth-personal' || method === 'oauth-business') {
-    if (platform === 'win32') {
-      const doomed = new Set(OAUTH_COLLIDING_ENV_KEYS.map((k) => k.toLowerCase()));
-      for (const key of Object.keys(env)) {
-        if (doomed.has(key.toLowerCase())) delete env[key];
-      }
-    } else {
-      for (const key of OAUTH_COLLIDING_ENV_KEYS) {
-        delete env[key];
-      }
-    }
+    deleteEnvKeys(env, OAUTH_COLLIDING_ENV_KEYS, platform);
   }
   return env;
 }
@@ -1061,4 +1073,199 @@ export async function discoverAcpModels(
   } finally {
     await proc.dispose();
   }
+}
+
+export interface AgyLoginProcessLike {
+  readonly stdin: NodeJS.WritableStream | null;
+  readonly stdout: NodeJS.ReadableStream | null;
+  readonly stderr: NodeJS.ReadableStream | null;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  readonly killed: boolean;
+  kill(signal?: NodeJS.Signals | number): boolean;
+  once(event: 'error', listener: (err: Error) => void): this;
+  once(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
+  off(event: 'error', listener: (err: Error) => void): this;
+  off(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
+}
+
+export type AgyLoginSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: {
+    readonly stdio: ['pipe', 'pipe', 'pipe'];
+    readonly env: Record<string, string | undefined>;
+  },
+) => AgyLoginProcessLike;
+
+export interface StartAgyLoginOptions {
+  readonly binaryPath?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly spawnFn?: AgyLoginSpawnFn;
+  readonly urlTimeoutMs?: number;
+  readonly callbackTimeoutMs?: number;
+  readonly abandonTimeoutMs?: number;
+}
+
+export interface AgyLoginHandle {
+  readonly url: string;
+  readonly submit: (code: string) => Promise<void>;
+  readonly cancel: () => void;
+}
+
+const GOOGLE_OAUTH_URL_RE = /https:\/\/accounts\.google\.com\/\S+(?=\s)/;
+
+/**
+ * Starts an official `agy acp --login` flow, waits for the Google OAuth URL,
+ * and returns a handle to submit the authorization code/callback URL or cancel.
+ */
+export async function startAgyLogin(options: StartAgyLoginOptions = {}): Promise<AgyLoginHandle> {
+  const binary = options.binaryPath ?? resolveAgyBinary();
+  const urlTimeoutMs = options.urlTimeoutMs ?? 15_000;
+  const callbackTimeoutMs = options.callbackTimeoutMs ?? 60_000;
+  const abandonTimeoutMs = options.abandonTimeoutMs ?? 5 * 60_000;
+  const spawnEnv = buildAgySpawnEnv({
+    ...(options.env ?? process.env),
+    ANTIGRAVITY_ACP_AUTH_METHOD: 'oauth-personal',
+  });
+  const spawner: AgyLoginSpawnFn =
+    options.spawnFn ??
+    ((cmd, args, opts) =>
+      spawn(cmd, [...args], {
+        stdio: opts.stdio,
+        env: opts.env,
+      }));
+
+  const child = spawner(binary, ['acp', '--login'], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: spawnEnv,
+  });
+
+  const killChild = () => {
+    if (!child.killed && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill();
+      } catch {}
+    }
+  };
+
+  let output = '';
+  const url = await new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.stdout?.off('data', onChunk);
+      child.stderr?.off('data', onChunk);
+      child.off('error', onError);
+      child.off('exit', onExit);
+    };
+    const onChunk = (chunk: Buffer | string) => {
+      if (settled) return;
+      output += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const match = GOOGLE_OAUTH_URL_RE.exec(output);
+      if (match) {
+        settled = true;
+        cleanup();
+        resolve(match[0]);
+      }
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        reject(new AgyNotFoundError(binary));
+        return;
+      }
+      reject(err);
+    };
+    const onExit = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`agy acp --login exited (${code}) before URL: ${output.trim()}`));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killChild();
+      reject(new Error(`Timed out waiting for agy login URL. Output: ${output.trim()}`));
+    }, urlTimeoutMs);
+    timer.unref?.();
+
+    child.stdout?.on('data', onChunk);
+    child.stderr?.on('data', onChunk);
+    child.once('error', onError);
+    child.once('exit', onExit);
+  });
+
+  const abandonTimer = setTimeout(() => {
+    killChild();
+  }, abandonTimeoutMs);
+  abandonTimer.unref?.();
+
+  const cancel = () => {
+    clearTimeout(abandonTimer);
+    killChild();
+  };
+
+  const submit = async (code: string): Promise<void> => {
+    clearTimeout(abandonTimer);
+    const trimmed = code.trim();
+    if (!trimmed) {
+      throw new Error('Authorization code or callback URL cannot be empty.');
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`agy acp --login process already exited (code=${child.exitCode}, signal=${child.signalCode})`);
+    }
+
+    let tail = '';
+    const collect = (c: Buffer | string) => {
+      tail += typeof c === 'string' ? c : c.toString('utf8');
+    };
+    child.stdout?.on('data', collect);
+    child.stderr?.on('data', collect);
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        child.stdout?.off('data', collect);
+        child.stderr?.off('data', collect);
+        child.off('error', onError);
+        child.off('exit', onExit);
+        child.stdin?.off('error', onError);
+      };
+      const onError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const onExit = (exitCode: number | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (exitCode === 0) resolve();
+        else reject(new Error(tail.trim() || `agy acp --login exited with code ${exitCode}`));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        killChild();
+        reject(new Error(`Timed out waiting for agy acp --login to complete. Output: ${tail.trim()}`));
+      }, callbackTimeoutMs);
+      timer.unref?.();
+
+      child.once('error', onError);
+      child.once('exit', onExit);
+      child.stdin?.once('error', onError);
+      child.stdin?.write(`${trimmed}\n`);
+      child.stdin?.end();
+    });
+  };
+
+  return { url, submit, cancel };
 }
