@@ -22,8 +22,8 @@ Thanks for your interest in contributing!
 
    The GUI build is deliberately named `build:gui`, not `build`. OpenCode's
    git plugin installer runs a `build` script during preparation, and on
-   OpenCode 2.4.3 that step fails with `Unrecognized flag: --force in command
-   opencode`, making `opencode plugin add git+https://...` fail. Keeping the
+   OpenCode 2.4.3 that step fails with `Unrecognized flag: --force in command opencode`,
+   making `opencode plugin add git+https://...` fail. Keeping the
    script under another name lets the repo install from git; `src/` is shipped
    as-is and `dist/gui-experimental.cjs` is committed, so no build is needed
    at install time.

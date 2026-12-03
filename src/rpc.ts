@@ -1,63 +1,63 @@
-import { Rpc } from "@opencode/plugin/rpc"
+import { Rpc } from '@opencode/plugin/rpc';
 
-export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
+export type AcpMode = 'auto' | 'accept-edits' | 'default' | 'plan';
 
 export interface AcpSessionState {
-  readonly sessionID: string
-  readonly mode: AcpMode
-  readonly codeModeEnabled: boolean
-  readonly starting: boolean
-  readonly acpSessionId: string | null
-  readonly connected: boolean
-  readonly busy: boolean
-  readonly modelCount: number
-  readonly relayedToolCount: number
-  readonly lastError: string | null
-  readonly cooldownUntil: number | null
+  readonly sessionID: string;
+  readonly mode: AcpMode;
+  readonly codeModeEnabled: boolean;
+  readonly starting: boolean;
+  readonly acpSessionId: string | null;
+  readonly connected: boolean;
+  readonly busy: boolean;
+  readonly modelCount: number;
+  readonly relayedToolCount: number;
+  readonly lastError: string | null;
+  readonly cooldownUntil: number | null;
 }
 
 const sessionIdSchema = {
-  type: "object",
+  type: 'object',
   properties: {
-    sessionID: { type: "string" },
+    sessionID: { type: 'string' },
   },
-  required: ["sessionID"],
+  required: ['sessionID'],
   additionalProperties: false,
-} as const
+} as const;
 
 const stateSchema = {
-  type: "object",
+  type: 'object',
   properties: {
-    sessionID: { type: "string" },
-    mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
-    codeModeEnabled: { type: "boolean" },
-    starting: { type: "boolean" },
-    acpSessionId: { anyOf: [{ type: "string" }, { type: "null" }] },
-    connected: { type: "boolean" },
-    busy: { type: "boolean" },
-    modelCount: { type: "number" },
-    relayedToolCount: { type: "number" },
-    lastError: { anyOf: [{ type: "string" }, { type: "null" }] },
-    cooldownUntil: { anyOf: [{ type: "number" }, { type: "null" }] },
+    sessionID: { type: 'string' },
+    mode: { type: 'string', enum: ['auto', 'accept-edits', 'default', 'plan'] },
+    codeModeEnabled: { type: 'boolean' },
+    starting: { type: 'boolean' },
+    acpSessionId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+    connected: { type: 'boolean' },
+    busy: { type: 'boolean' },
+    modelCount: { type: 'number' },
+    relayedToolCount: { type: 'number' },
+    lastError: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+    cooldownUntil: { anyOf: [{ type: 'number' }, { type: 'null' }] },
   },
   required: [
-    "sessionID",
-    "mode",
-    "codeModeEnabled",
-    "starting",
-    "acpSessionId",
-    "connected",
-    "busy",
-    "modelCount",
-    "relayedToolCount",
-    "lastError",
-    "cooldownUntil",
+    'sessionID',
+    'mode',
+    'codeModeEnabled',
+    'starting',
+    'acpSessionId',
+    'connected',
+    'busy',
+    'modelCount',
+    'relayedToolCount',
+    'lastError',
+    'cooldownUntil',
   ],
   additionalProperties: false,
-} as const
+} as const;
 
 export const AcpRpc = Rpc.define({
-  id: "antigravity-acp",
+  id: 'antigravity-acp',
   methods: {
     getState: {
       input: sessionIdSchema,
@@ -65,24 +65,24 @@ export const AcpRpc = Rpc.define({
     },
     setMode: {
       input: {
-        type: "object",
+        type: 'object',
         properties: {
-          sessionID: { type: "string" },
-          mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
+          sessionID: { type: 'string' },
+          mode: { type: 'string', enum: ['auto', 'accept-edits', 'default', 'plan'] },
         },
-        required: ["sessionID", "mode"],
+        required: ['sessionID', 'mode'],
         additionalProperties: false,
       },
       output: stateSchema,
     },
     setCodeMode: {
       input: {
-        type: "object",
+        type: 'object',
         properties: {
-          sessionID: { type: "string" },
-          codeModeEnabled: { type: "boolean" },
+          sessionID: { type: 'string' },
+          codeModeEnabled: { type: 'boolean' },
         },
-        required: ["sessionID", "codeModeEnabled"],
+        required: ['sessionID', 'codeModeEnabled'],
         additionalProperties: false,
       },
       output: stateSchema,
@@ -93,9 +93,9 @@ export const AcpRpc = Rpc.define({
     },
     warmSession: {
       input: {
-        type: "object",
+        type: 'object',
         properties: {
-          sessionID: { type: "string" },
+          sessionID: { type: 'string' },
         },
         additionalProperties: false,
       },
@@ -103,19 +103,19 @@ export const AcpRpc = Rpc.define({
     },
     reloadModels: {
       input: {
-        type: "object",
+        type: 'object',
         properties: {},
         additionalProperties: false,
       },
       output: {
-        type: "object",
+        type: 'object',
         properties: {
-          modelCount: { type: "number" },
+          modelCount: { type: 'number' },
         },
-        required: ["modelCount"],
+        required: ['modelCount'],
         additionalProperties: false,
       },
     },
   },
   events: {},
-})
+});

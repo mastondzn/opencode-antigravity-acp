@@ -35,13 +35,13 @@ Plugins like OAuth token extractors or local reverse proxies pull credentials ou
 
 This plugin follows the same official-harness architecture used by tools like **T3 Code** and **Zed ACP**:
 
-| Aspect | OAuth / Proxy Plugins | `opencode-antigravity-acp` (Code Mode default, Pure ACP opt-out) |
-| :--- | :--- | :--- |
-| **Auth & headers** | Extracts OAuth tokens; spoofs IDE/API headers | None — spawns your local signed-in `agy acp` binary directly + official `authenticate` |
-| **Protocol** | Unofficial private HTTP API emulation | Official stdio JSON-RPC Agent Client Protocol (`agy acp --stdio --process-per-session`) |
-| **Prompt injection** | Raw outer-harness system prompts / tool schemas leak upstream | Zero system injection — `input.system = []`, no `<workspace_tools_bridge>` / `<workspace_context>` (tool schemas never injected; `input.tools` reduced to `question` in Pure ACP opt-out, allowlist preserved in Code Mode default only for `mcp_oc_*` round-trips) |
-| **History replay** | Replays foreign model turns verbatim (incl. tool calls) | Never replays tool/reasoning state — cross-model switches send a plain-text-only handoff (`[Historical user/assistant]`, 16k cap) + latest prompt |
-| **429 / Quota error handling** | Often retries repeatedly in tight loops | Fail-fast circuit breaker halts on attempt #1 and trips a 60s persisted cooldown |
+| Aspect                         | OAuth / Proxy Plugins                                         | `opencode-antigravity-acp` (Code Mode default, Pure ACP opt-out)                                                                                                                                                                                                    |
+| :----------------------------- | :------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Auth & headers**             | Extracts OAuth tokens; spoofs IDE/API headers                 | None — spawns your local signed-in `agy acp` binary directly + official `authenticate`                                                                                                                                                                              |
+| **Protocol**                   | Unofficial private HTTP API emulation                         | Official stdio JSON-RPC Agent Client Protocol (`agy acp --stdio --process-per-session`)                                                                                                                                                                             |
+| **Prompt injection**           | Raw outer-harness system prompts / tool schemas leak upstream | Zero system injection — `input.system = []`, no `<workspace_tools_bridge>` / `<workspace_context>` (tool schemas never injected; `input.tools` reduced to `question` in Pure ACP opt-out, allowlist preserved in Code Mode default only for `mcp_oc_*` round-trips) |
+| **History replay**             | Replays foreign model turns verbatim (incl. tool calls)       | Never replays tool/reasoning state — cross-model switches send a plain-text-only handoff (`[Historical user/assistant]`, 16k cap) + latest prompt                                                                                                                   |
+| **429 / Quota error handling** | Often retries repeatedly in tight loops                       | Fail-fast circuit breaker halts on attempt #1 and trips a 60s persisted cooldown                                                                                                                                                                                    |
 
 ---
 
@@ -120,7 +120,7 @@ When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above t
   - `Ask` — Prompts before file edits and shell commands.
   - `Plan` — Creates a plan before executing changes.
 - **Tool bridge:**
-  - `+ Code Mode` *(default)* — Attaches only the single `oc` Code Mode MCP server *(reconnects automatically with conversation preserved, zero prompt injection)*.
+  - `+ Code Mode` _(default)_ — Attaches only the single `oc` Code Mode MCP server _(reconnects automatically with conversation preserved, zero prompt injection)_.
   - `Pure ACP` — `mcpServers: []`, zero bridged MCPs, 100% native `agy acp`.
 - **Actions & Slash commands:**
   - `/agy-reset` — Disposes and resets the active Antigravity ACP session for the current session (background command).
