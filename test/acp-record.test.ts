@@ -59,4 +59,18 @@ describe('acp-record', () => {
     expect(events[1].data).toEqual({ text: 'hello' });
     expect(events[1].seq).toBe(2);
   });
+
+  test('separate recorder instances never share a file, even in the same second', () => {
+    const dir = makeDir();
+    const now = () => 1_796_000_000_000;
+    const first = createAcpRecorder({ enabled: true, directory: dir, now });
+    const second = createAcpRecorder({ enabled: true, directory: dir, now });
+    first.record('bridge.start', { instance: 1 });
+    second.record('bridge.start', { instance: 2 });
+    const files = readdirSync(dir).sort();
+    expect(files.length).toBe(2);
+    const events = files.map((file) => (readAcpRecord(path.join(dir, file)) as any[])[0]);
+    expect(events.map((event) => event.seq)).toEqual([1, 1]);
+    expect(events.map((event) => event.data.instance).sort()).toEqual([1, 2]);
+  });
 });

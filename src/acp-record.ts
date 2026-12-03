@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -138,7 +139,7 @@ export function createAcpRecorder(options: AcpRecorderOptions = {}): AcpRecorder
     if (existing) return existing;
     const stamp = new Date(now).toISOString().replace(/[-:]/g, '').replace(/\..+$/, '');
     const file = {
-      path: path.join(directory, `${sanitizeSegment(key)}-${stamp}-${process.pid}.jsonl`),
+      path: path.join(directory, `${sanitizeSegment(key)}-${stamp}-${process.pid}-${randomUUID().slice(0, 8)}.jsonl`),
       bytes: 0,
       seq: 0,
       capped: false,
